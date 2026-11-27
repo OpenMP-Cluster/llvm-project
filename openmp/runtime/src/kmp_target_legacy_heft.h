@@ -262,6 +262,7 @@ private:
   DeviceAvailMap DeviceAvail;
   /// Communication map
   CommunicationMap CommunicationCost;
+  CommunicationMap CommunicationBytes;
   /// Computation map
   ComputationMap ComputationCost;
   /// File where to dump HEFT information
