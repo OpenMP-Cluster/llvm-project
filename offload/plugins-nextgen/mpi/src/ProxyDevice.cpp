@@ -124,6 +124,13 @@ struct ProxyDevice {
       co_await std::suspend_always{};
     }
 
+    if (std::getenv("OMPC_CCR_PROFILE")) {
+      std::fprintf(stderr,
+          "[CCR-DEBUG] PROXY_WAIT async=%p kernel_seconds=%.9f\n",
+          AsyncInfoPtr, TgtAsyncInfo->KernelExecutionTime);
+      std::fflush(stderr);
+    }
+
     co_return llvm::Error::success();
   }
 
@@ -411,10 +418,34 @@ struct ProxyDevice {
       REPORT("Retrieve event failed with msg: %s\n",
              toString(std::move(Error)).data());
 
+    // Collect GPU kernel time completed during the retrieve operation.
+    // Consume it once to avoid duplicate accounting in later sync/query.
+    double KernelTime = 0.0;
+
+    {
+      std::lock_guard<std::mutex> Lock(TgtAsyncInfo->AsyncInfoMutex);
+
+      auto *Info = TgtAsyncInfo->AsyncInfoPtr.get();
+
+      KernelTime = Info->KernelExecutionTime;
+      Info->KernelExecutionTime = 0.0;
+
+      if (KernelTime > 0.0 &&
+          !TgtAsyncInfo->KernelLaunchTimes.empty())
+        TgtAsyncInfo->KernelLaunchTimes.pop_front();
+    }
+
+    if (KernelTime > 0.0)
+      ccrLog("compute", RequestManager.DeviceId, 0,
+             KernelTime * 1000.0);
+
     RequestManager.send(&DeviceOpStatus, sizeof(bool), MPI_BYTE);
 
     if (!DeviceOpStatus)
       co_return (co_await RequestManager);
+
+    // Forward the consumed kernel duration to the head.
+    RequestManager.send(&KernelTime, 1, MPI_DOUBLE);
 
     const double CcrStart = ccrNowMs();
     RequestManager.sendInBatchs(DataHandler.HstPtr, Size);

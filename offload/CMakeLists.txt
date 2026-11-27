@@ -367,7 +367,12 @@ set(LIBOMPTARGET_LLVM_LIBRARY_INTDIR "${LIBOMPTARGET_INTDIR}" CACHE STRING
 
 set(LIBOMPTARGET_SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/libomptarget)
 
-add_subdirectory(tools/offload-tblgen)
+# Standalone CCR build: reuse the precompiled TableGen tool.
+add_executable(offload-tblgen IMPORTED GLOBAL)
+set_target_properties(offload-tblgen PROPERTIES
+  IMPORTED_LOCATION
+  "${LLVM_TOOLS_BINARY_DIR}/offload-tblgen"
+)
 
 # Build offloading plugins and device RTLs if they are available.
 add_subdirectory(plugins-nextgen)
@@ -375,6 +380,19 @@ add_subdirectory(DeviceRTL)
 add_subdirectory(tools)
 
 # Build target agnostic offloading library.
+
+# CCR: redirect missing LLVM static imports to the shared LLVM library.
+foreach(_ccr_target LLVMSupport LLVMDemangle)
+  if(TARGET ${_ccr_target})
+    set_target_properties(${_ccr_target} PROPERTIES
+      IMPORTED_LOCATION_RELEASE
+        "/tmp/llvm-ccr-libs/lib/libLLVM.so"
+      IMPORTED_LOCATION
+        "/tmp/llvm-ccr-libs/lib/libLLVM.so"
+    )
+  endif()
+endforeach()
+
 add_subdirectory(libomptarget)
 
 add_subdirectory(liboffload)

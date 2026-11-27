@@ -115,12 +115,14 @@ llvm_update_compile_flags(llvm-offload-mpi-proxy-device)
 target_link_libraries(llvm-offload-mpi-proxy-device PRIVATE
   EventSystem
   MPI::MPI_CXX
-  LLVMSupport
-  LLVMFrontendOpenMP
+  /tmp/llvm-ccr-libs/lib/libLLVM.so
   omp
 )
 
-add_dependencies(llvm-offload-mpi-proxy-device omp)
+# Standalone CCR build: libomp is already compiled.
+if(TARGET omp)
+  add_dependencies(llvm-offload-mpi-proxy-device omp)
+endif()
 
 target_include_directories(llvm-offload-mpi-proxy-device PRIVATE
   ${LIBOMPTARGET_INCLUDE_DIR}

@@ -153,6 +153,48 @@ Error iterateAgentMemoryPools(hsa_agent_t Agent, CallbackTy Cb) {
                        "error in hsa_amd_agent_iterate_memory_pools: %s");
 }
 
+\
+Error reportCCRCopy(const char *Kind, uint64_t Bytes,
+                    hsa_signal_t Signal) {
+  if (!std::getenv("OMPC_CCR_PROFILE"))
+    return Plugin::success();
+
+  uint64_t Frequency = 0;
+  hsa_status_t Status = hsa_system_get_info(
+      HSA_SYSTEM_INFO_TIMESTAMP_FREQUENCY, &Frequency);
+
+  if (auto Err = Plugin::check(
+          Status, "error reading HSA timestamp frequency: %s"))
+    return Err;
+
+  hsa_amd_profiling_async_copy_time_t Time{};
+  Status = hsa_amd_profiling_get_async_copy_time(Signal, &Time);
+
+  if (auto Err = Plugin::check(
+          Status, "error reading HSA copy timestamps: %s"))
+    return Err;
+
+  if (!Frequency || !Time.start || Time.end < Time.start)
+    return Plugin::error(ErrorCode::INVALID_ARGUMENT,
+                         "invalid HSA copy timestamps");
+
+  double Ms = 1000.0 *
+      static_cast<double>(Time.end - Time.start) /
+      static_cast<double>(Frequency);
+
+  std::fprintf(stderr,
+      "[CCR-COPY] kind=%s bytes=%llu start=%llu end=%llu freq=%llu ms=%.9f\n",
+      Kind,
+      static_cast<unsigned long long>(Bytes),
+      static_cast<unsigned long long>(Time.start),
+      static_cast<unsigned long long>(Time.end),
+      static_cast<unsigned long long>(Frequency),
+      Ms);
+
+  std::fflush(stderr);
+  return Plugin::success();
+}
+
 /// Dispatches an asynchronous memory copy.
 /// Enables different SDMA engines for the dispatch in a round-robin fashion.
 Error asyncMemCopy(bool UseMultipleSdmaEngines, void *Dst, hsa_agent_t DstAgent,
@@ -167,11 +209,6 @@ Error asyncMemCopy(bool UseMultipleSdmaEngines, void *Dst, hsa_agent_t DstAgent,
   }
 
 // This solution is probably not the best
-#if !(HSA_AMD_INTERFACE_VERSION_MAJOR >= 1 &&                                  \
-      HSA_AMD_INTERFACE_VERSION_MINOR >= 2)
-  return Plugin::error(ErrorCode::UNSUPPORTED,
-                       "async copy on selected SDMA requires ROCm 5.7");
-#else
   static std::atomic<int> SdmaEngine{1};
 
   // This atomics solution is probably not the best, but should be sufficient
@@ -190,7 +227,6 @@ Error asyncMemCopy(bool UseMultipleSdmaEngines, void *Dst, hsa_agent_t DstAgent,
   SdmaEngine.store(LocalSdmaEngine, std::memory_order_relaxed);
 
   return Plugin::check(S, "error in hsa_amd_memory_async_copy_on_engine: %s");
-#endif
 }
 
 Error getTargetTripleAndFeatures(hsa_agent_t Agent,
@@ -694,7 +730,18 @@ struct AMDGPUQueueTy {
     hsa_status_t Status =
         hsa_queue_create(Agent, QueueSize, HSA_QUEUE_TYPE_MULTI, callbackError,
                          &Device, UINT32_MAX, UINT32_MAX, &Queue);
-    return Plugin::check(Status, "error in hsa_queue_create: %s");
+    if (auto Err = Plugin::check(Status, "error in hsa_queue_create: %s"))
+      return Err;
+
+    // Enable device-side kernel timestamps only for CCR experiments.
+    if (std::getenv("OMPC_CCR_PROFILE")) {
+      Status = hsa_amd_profiling_set_profiler_enabled(Queue, 1);
+      if (auto Err = Plugin::check(
+              Status, "error enabling HSA kernel profiling: %s"))
+        return Err;
+    }
+
+    return Plugin::success();
   }
 
   /// Deinitialize the queue and destroy its resources.
@@ -945,6 +992,12 @@ private:
     /// operation as input signal.
     AMDGPUSignalTy *Signal;
 
+    /// Whether this slot represents an HSA kernel dispatch.
+    bool IsKernel = false;
+
+    const char *CCRCopyKind = nullptr;
+    uint64_t CCRCopyBytes = 0;
+
     /// The actions that must be performed after the operation's completion. Set
     /// to nullptr when there is no action to perform.
     llvm::SmallVector<AMDGPUStreamCallbackTy *> Callbacks;
@@ -1054,6 +1107,9 @@ private:
   /// operation that was already finalized in a previous stream sycnhronize.
   uint32_t SyncCycle;
 
+  /// Accumulated device-side kernel execution time, in seconds.
+  double KernelExecutionTime = 0.0;
+
   /// Mutex to protect stream's management.
   mutable std::mutex Mutex;
 
@@ -1086,6 +1142,9 @@ private:
 
     // Set the output signal of the current slot.
     Slots[Curr].Signal = OutputSignal;
+    Slots[Curr].IsKernel = false;
+    Slots[Curr].CCRCopyKind = nullptr;
+    Slots[Curr].CCRCopyBytes = 0;
 
     return std::make_pair(Curr, InputSignal);
   }
@@ -1093,7 +1152,55 @@ private:
   /// Complete all pending post actions and reset the stream after synchronizing
   /// or positively querying the stream.
   Error complete() {
+    uint64_t TimestampFrequency = 0;
+    if (std::getenv("OMPC_CCR_PROFILE")) {
+      hsa_status_t Status = hsa_system_get_info(
+          HSA_SYSTEM_INFO_TIMESTAMP_FREQUENCY, &TimestampFrequency);
+      if (auto Err = Plugin::check(
+              Status, "error reading HSA timestamp frequency: %s"))
+        return Err;
+      if (!TimestampFrequency)
+        return Plugin::error(ErrorCode::INVALID_ARGUMENT,
+                             "invalid HSA timestamp frequency");
+    }
+
     for (uint32_t Slot = 0; Slot < NextSlot; ++Slot) {
+      // Read kernel timestamps before callbacks and signal recycling.
+      if (TimestampFrequency && Slots[Slot].IsKernel) {
+        hsa_amd_profiling_dispatch_time_t Time{};
+        hsa_status_t Status = hsa_amd_profiling_get_dispatch_time(
+            Agent, Slots[Slot].Signal->get(), &Time);
+        if (auto Err = Plugin::check(
+                Status, "error reading HSA kernel timestamps: %s"))
+          return Err;
+
+        if (std::getenv("OMPC_CCR_PROFILE")) {
+          std::fprintf(stderr,
+              "[CCR-DEBUG] HSA kernel slot=%u start=%llu end=%llu freq=%llu ms=%.9f\n",
+              Slot,
+              static_cast<unsigned long long>(Time.start),
+              static_cast<unsigned long long>(Time.end),
+              static_cast<unsigned long long>(TimestampFrequency),
+              Time.end >= Time.start
+                  ? 1000.0 * static_cast<double>(Time.end - Time.start) /
+                        static_cast<double>(TimestampFrequency)
+                  : -1.0);
+          std::fflush(stderr);
+        }
+
+        if (Time.end >= Time.start)
+          KernelExecutionTime +=
+              static_cast<double>(Time.end - Time.start) /
+              static_cast<double>(TimestampFrequency);
+      }
+
+      if (Slots[Slot].CCRCopyKind)
+        if (auto Err = hsa_utils::reportCCRCopy(
+                Slots[Slot].CCRCopyKind,
+                Slots[Slot].CCRCopyBytes,
+                Slots[Slot].Signal->get()))
+          return Err;
+
       // Take the post action of the operation if any.
       if (auto Err = Slots[Slot].performAction())
         return Err;
@@ -1257,6 +1364,9 @@ public:
     // Consume stream slot and compute dependencies.
     auto [Curr, InputSignal] = consume(OutputSignal);
 
+    // Mark this slot as a kernel dispatch for HSA profiling.
+    Slots[Curr].IsKernel = true;
+
     // Setup the post action to release the kernel args buffer.
     if (auto Err = Slots[Curr].schedReleaseBuffer(KernelArgs, MemoryManager))
       return Err;
@@ -1289,7 +1399,8 @@ public:
 
   /// Push an asynchronous memory copy between pinned memory buffers.
   Error pushPinnedMemoryCopyAsync(void *Dst, const void *Src,
-                                  uint64_t CopySize) {
+                                  uint64_t CopySize,
+                                  const char *CopyKind) {
     // Retrieve an available signal for the operation's output.
     AMDGPUSignalTy *OutputSignal = nullptr;
     if (auto Err = SignalManager.getResource(OutputSignal))
@@ -1301,6 +1412,8 @@ public:
 
     // Consume stream slot and compute dependencies.
     auto [Curr, InputSignal] = consume(OutputSignal);
+    Slots[Curr].CCRCopyKind = CopyKind;
+    Slots[Curr].CCRCopyBytes = CopySize;
 
     // Issue the async memory copy.
     if (InputSignal && InputSignal->load()) {
@@ -1337,6 +1450,8 @@ public:
 
     // Consume stream slot and compute dependencies.
     auto [Curr, InputSignal] = consume(OutputSignals[0]);
+    Slots[Curr].CCRCopyKind = "d2h";
+    Slots[Curr].CCRCopyBytes = CopySize;
 
     // Setup the post action for releasing the intermediate buffer.
     if (auto Err = Slots[Curr].schedReleaseBuffer(Inter, MemoryManager))
@@ -1436,6 +1551,9 @@ public:
         return Err;
     }
 
+    Slots[Curr].CCRCopyKind = "h2d";
+    Slots[Curr].CCRCopyBytes = CopySize;
+
     // Setup the post action to release the intermediate pinned buffer.
     if (auto Err = Slots[Curr].schedReleaseBuffer(Inter, MemoryManager))
       return Err;
@@ -1466,6 +1584,8 @@ public:
 
     // Consume stream slot and compute dependencies.
     auto [Curr, InputSignal] = consume(OutputSignal);
+    Slots[Curr].CCRCopyKind = "d2d";
+    Slots[Curr].CCRCopyBytes = CopySize;
 
     // The agents need to have access to the corresponding memory
     // This is presently only true if the pointers were originally
@@ -1521,6 +1641,14 @@ public:
       return std::move(Err);
 
     return true;
+  }
+
+  /// Return accumulated kernel time in seconds and reset the counter.
+  double consumeKernelExecutionTime() {
+    std::lock_guard<std::mutex> Lock(Mutex);
+    double Time = KernelExecutionTime;
+    KernelExecutionTime = 0.0;
+    return Time;
   }
 
   const AMDGPUQueueTy *getQueue() const { return Queue; }
@@ -2260,6 +2388,10 @@ struct AMDGPUDeviceTy : public GenericDeviceTy, AMDGenericDeviceTy {
     if (auto Err = Stream->synchronize())
       return Err;
 
+    if (std::getenv("OMPC_CCR_PROFILE"))
+      AsyncInfo.KernelExecutionTime +=
+          Stream->consumeKernelExecutionTime();
+
     // Once the stream is synchronized, return it to stream pool and reset
     // AsyncInfo. This is to make sure the synchronization only works for its
     // own tasks.
@@ -2280,6 +2412,15 @@ struct AMDGPUDeviceTy : public GenericDeviceTy, AMDGenericDeviceTy {
     // Return if it the stream did not complete yet.
     if (!(*CompletedOrErr))
       return Plugin::success();
+
+    if (std::getenv("OMPC_CCR_PROFILE")) {
+      double Time = Stream->consumeKernelExecutionTime();
+      AsyncInfo.KernelExecutionTime += Time;
+      std::fprintf(stderr,
+          "[CCR-DEBUG] HSA_CONSUME seconds=%.9f accumulated=%.9f\n",
+          Time, AsyncInfo.KernelExecutionTime);
+      std::fflush(stderr);
+    }
 
     // Once the stream is completed, return it to stream pool and reset
     // AsyncInfo. This is to make sure the synchronization only works for its
@@ -2349,7 +2490,7 @@ struct AMDGPUDeviceTy : public GenericDeviceTy, AMDGenericDeviceTy {
             PinnedAllocs.getDeviceAccessiblePtrFromPinnedBuffer(HstPtr)) {
       if (auto Err = getStream(AsyncInfoWrapper, Stream))
         return Err;
-      return Stream->pushPinnedMemoryCopyAsync(TgtPtr, PinnedPtr, Size);
+      return Stream->pushPinnedMemoryCopyAsync(TgtPtr, PinnedPtr, Size, "h2d");
     }
 
     // For large transfers use synchronous behavior.
@@ -2375,6 +2516,10 @@ struct AMDGPUDeviceTy : public GenericDeviceTy, AMDGenericDeviceTy {
         return Err;
 
       if (auto Err = Signal.wait(getStreamBusyWaitMicroseconds()))
+        return Err;
+
+      if (auto Err = hsa_utils::reportCCRCopy(
+              "h2d", Size, Signal.get()))
         return Err;
 
       if (auto Err = Signal.deinit())
@@ -2409,7 +2554,7 @@ struct AMDGPUDeviceTy : public GenericDeviceTy, AMDGenericDeviceTy {
       if (auto Err = getStream(AsyncInfoWrapper, Stream))
         return Err;
 
-      return Stream->pushPinnedMemoryCopyAsync(PinnedPtr, TgtPtr, Size);
+      return Stream->pushPinnedMemoryCopyAsync(PinnedPtr, TgtPtr, Size, "d2h");
     }
 
     // For large transfers use synchronous behavior.
@@ -2435,6 +2580,10 @@ struct AMDGPUDeviceTy : public GenericDeviceTy, AMDGenericDeviceTy {
         return Err;
 
       if (auto Err = Signal.wait(getStreamBusyWaitMicroseconds()))
+        return Err;
+
+      if (auto Err = hsa_utils::reportCCRCopy(
+              "d2h", Size, Signal.get()))
         return Err;
 
       if (auto Err = Signal.deinit())
@@ -2479,6 +2628,10 @@ struct AMDGPUDeviceTy : public GenericDeviceTy, AMDGenericDeviceTy {
         return Err;
 
       if (auto Err = Signal.wait(getStreamBusyWaitMicroseconds()))
+        return Err;
+
+      if (auto Err = hsa_utils::reportCCRCopy(
+              "d2d", Size, Signal.get()))
         return Err;
 
       return Signal.deinit();
@@ -3131,6 +3284,13 @@ struct AMDGPUPluginTy final : public GenericPluginTy {
     // The initialization of HSA was successful. It should be safe to call
     // HSA functions from now on, e.g., hsa_shut_down.
     Initialized = true;
+
+    if (std::getenv("OMPC_CCR_PROFILE")) {
+      Status = hsa_amd_profiling_async_copy_enable(true);
+      if (auto Err = Plugin::check(
+              Status, "error enabling HSA copy profiling: %s"))
+        return std::move(Err);
+    }
 
     // Register event handler to detect memory errors on the devices.
     Status = hsa_amd_register_system_event_handler(eventHandler, this);

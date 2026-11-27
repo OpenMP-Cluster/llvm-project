@@ -370,12 +370,21 @@ EventTy retrieve(MPIRequestManagerTy RequestManager, int64_t Size, void *HstPtr,
   if (!DeviceOpStatus)
     co_return createError("Failed to retrieve %p TgtPtr.", TgtPtr);
 
+  double KernelTime = 0.0;
+  RequestManager.receive(&KernelTime, 1, MPI_DOUBLE);
+
   RequestManager.receiveInBatchs(HstPtr, Size);
 
   // Event completion notification
   RequestManager.receive(nullptr, 0, MPI_BYTE);
 
-  co_return (co_await RequestManager);
+  if (auto Error = co_await RequestManager; Error)
+    co_return Error;
+
+  if (AsyncInfoPtr && KernelTime > 0.0)
+    AsyncInfoPtr->KernelExecutionTime += KernelTime;
+
+  co_return llvm::Error::success();
 }
 
 EventTy localExchange(MPIRequestManagerTy RequestManager, void *SrcPtr,
@@ -586,7 +595,7 @@ EventTy queryAsync(MPIRequestManagerTy RequestManager,
     co_return Err;
 
   if (KernelTime > 0.0) {
-    AsyncInfoPtr->KernelExecutionTime = KernelTime;
+    AsyncInfoPtr->KernelExecutionTime += KernelTime;
   }
 
   co_return llvm::Error::success();

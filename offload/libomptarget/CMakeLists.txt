@@ -29,14 +29,11 @@ add_llvm_library(omptarget
   ${LIBOMPTARGET_INCLUDE_DIR}
   ${LIBOMPTARGET_BINARY_INCLUDE_DIR}
 
-  LINK_COMPONENTS
-  FrontendOpenMP
-  Support
-  Object
-
   LINK_LIBS
   PUBLIC
   ${LIBOMP}
+  PRIVATE
+  /tmp/llvm-ccr-libs/lib/libLLVM.so
 
   NO_INSTALL_RPATH
   BUILDTREE_ONLY
