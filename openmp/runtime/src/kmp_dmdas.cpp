@@ -1563,6 +1563,99 @@ void RuntimeScheduler::update_priorities() {
 
 void RuntimeScheduler::recompute_priorities() { update_priorities(); }
 
+
+// Optional initial host-to-device communication model.
+// Latency is expressed in seconds, bandwidth in bytes/second.
+static double host_model_parameter(const char *key, int device,
+                                   double fallback, bool positive) {
+  char name[128];
+  snprintf(name, sizeof(name), "%s_%d", key, device);
+
+  const char *value = getenv(name);
+  if (!value)
+    value = getenv(key);
+
+  if (!value)
+    return fallback;
+
+  char *end = nullptr;
+  double result = std::strtod(value, &end);
+
+  if (end == value || *end != '\0' ||
+      !std::isfinite(result) || result < 0.0 ||
+      (positive && result == 0.0)) {
+    fprintf(stderr, "DMDAS: invalid host model parameter %s=%s\n",
+            key, value);
+    std::abort();
+  }
+
+  return result;
+}
+
+static double host_transfer_cost(DMDASTask *task,
+                                 RuntimeWorker *worker) {
+  // Disabled by default to preserve historical scheduling.
+  double bandwidth = host_model_parameter(
+      "OMPCLUSTER_DMDAS_HOST_BANDWIDTH", worker->device_id,
+      0.0, true);
+
+  if (bandwidth == 0.0 || task->model_id == 0)
+    return 0.0;
+
+  double latency = host_model_parameter(
+      "OMPCLUSTER_DMDAS_HOST_LATENCY", worker->device_id,
+      0.0, false);
+
+  auto *target = KMP_TASK_TO_TASKDATA(task->omp_task)->td_target_info;
+
+  if (!target || !target->args ||
+      !target->arg_sizes || !target->arg_types)
+    return 0.0;
+
+  // Mapping ABI flags from offload/include/omptarget.h.
+  constexpr uint64_t MapTo = 0x001;
+  constexpr uint64_t MapAlways = 0x004;
+  constexpr uint64_t MapPrivate = 0x080;
+  constexpr uint64_t MapLiteral = 0x100;
+
+  std::unordered_map<void *, size_t> counted;
+  double cost = 0.0;
+
+  for (int i = 0; i < target->num_args; ++i) {
+    uint64_t type = static_cast<uint64_t>(target->arg_types[i]);
+
+    if (!(type & MapTo) || (type & (MapPrivate | MapLiteral)))
+      continue;
+
+    if (target->arg_sizes[i] <= 0 || !target->args[i])
+      continue;
+
+    void *addr = target->args[i];
+    size_t bytes = static_cast<size_t>(target->arg_sizes[i]);
+
+    auto &data = g_data_manager.get(addr, bytes);
+
+    // Ordinary mappings with a known valid device copy are
+    // handled by the existing inter-device communication model.
+    if (!(type & MapAlways) &&
+        g_data_manager.source(data, worker->node))
+      continue;
+
+    // Avoid counting identical mapped regions twice.
+    auto it = counted.find(addr);
+
+    if (it == counted.end()) {
+      counted.emplace(addr, bytes);
+      cost += latency + static_cast<double>(bytes) / bandwidth;
+    } else if (bytes > it->second) {
+      cost += static_cast<double>(bytes - it->second) / bandwidth;
+      it->second = bytes;
+    }
+  }
+
+  return cost;
+}
+
 void RuntimeScheduler::submit(DMDASTask *task) {
   // Locality coefficient in seconds per byte.
   // Preserve the historical policy unless explicitly configured.
@@ -1596,9 +1689,11 @@ void RuntimeScheduler::submit(DMDASTask *task) {
 
     double compute_cost = g_perf_model.compute_cost(task, &worker);
 
-    double transfer_cost = 0.0;
+    double initial_transfer = host_transfer_cost(task, &worker);
+    double transfer_cost = initial_transfer;
 
-    double cost = worker.available_time + compute_cost;
+    double cost = worker.available_time + compute_cost +
+                  initial_transfer;
 
     double locality_bonus = 0.0;
 
@@ -1647,11 +1742,13 @@ void RuntimeScheduler::submit(DMDASTask *task) {
               "[DMDAS-PLACEMENT] task=%d model=%zx features=%zu "
               "worker=%d device=%d type=%d "
               "available=%.9g compute=%.9g transfer=%.9g "
+              "host_transfer=%.9g "
               "locality_bytes=%.0f bottom=%.9g score=%.9g\n",
               task->instance_id, task->model_id,
               task->perf_features.values.size(), worker.id, worker.device_id,
               worker.device_type, worker.available_time, compute_cost,
-              transfer_cost, locality_bonus, task->bottom_level, score);
+              transfer_cost, initial_transfer, locality_bonus,
+              task->bottom_level, score);
     }
 
     if (score < best_score) {
