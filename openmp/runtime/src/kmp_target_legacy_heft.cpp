@@ -184,6 +184,7 @@ void LegacyHEFTContext::clear() {
   UpwardRank.clear();
   DeviceAvail.clear();
   CommunicationCost.clear();
+  CommunicationBytes.clear();
   ComputationCost.clear();
 }
 
@@ -343,6 +344,23 @@ double LegacyHEFTContext::computeAvgCommCost(const kmp_target_task_t &A,
     }
   }
 
+  // Preserve the historical volume-based placement heuristic
+  // for deferred target-data tasks, independently of cost units.
+  if (A.is_target_task && B.is_target_task) {
+    // Look for arguments which are common between tasks A and B and accumulate
+    // their sizes in bytes.
+    for (int32_t I = 0; I < A.target_data.num_args; I++) {
+      for (int32_t J = 0; J < B.target_data.num_args; J++) {
+        if (A.target_data.args[I] == B.target_data.args[J]) {
+          TotalBytes += A.target_data.arg_sizes[I];
+        }
+      }
+    }
+
+  }
+
+  CommunicationBytes[&A][&B] = TotalBytes;
+
   if (__kmp_legacy_perf_enabled()) {
     const auto payloads = calibrated_edge_payloads(A, B);
 
@@ -367,16 +385,6 @@ double LegacyHEFTContext::computeAvgCommCost(const kmp_target_task_t &A,
 
     return CommunicationCost[&A][&B] =
         pairs ? total / static_cast<double>(pairs) : 0.0;
-  }
-
-  // Look for arguments which are common between tasks A and B and accumulate
-  // their sizes in bytes.
-  for (int32_t I = 0; I < A.target_data.num_args; I++) {
-    for (int32_t J = 0; J < B.target_data.num_args; J++) {
-      if (A.target_data.args[I] == B.target_data.args[J]) {
-        TotalBytes += A.target_data.arg_sizes[I];
-      }
-    }
   }
 
   CommunicationCost[&A][&B] = CommMultiplier * TotalBytes;
@@ -518,15 +526,15 @@ void LegacyHEFTContext::dump(int32_t NumDevices) {
     auto &task = *task_ptr;
     uint64_t ofid = (uint64_t)task.target_data.outlined_fn_id;
     fprintf(fp,
-            "%04d  0x%08lx  %10.2lf  %10.2lf  %10.2lf  %7d  %7d  %7d  %7d  %4d",
+            "%04d  0x%08lx  %14.8g  %14.8g  %14.8g  %7d  %7d  %7d  %7d  %4d",
             task.task_id, ofid, UpwardRank[&task], AST[&task], AFT[&task],
             Schedule[task.task_id].rank, isLegacyRootTask(task),
             isLegacyExitTask(task), isLegacyTargetDataTask(task),
             isLegacyClassicalTask(task));
     for (const auto &Device : Devices)
-      fprintf(fp, "  %10.2lf", EST[&task][Device]);
+      fprintf(fp, "  %14.8g", EST[&task][Device]);
     for (const auto &Device : Devices)
-      fprintf(fp, "  %10.2lf", EFT[&task][Device]);
+      fprintf(fp, "  %14.8g", EFT[&task][Device]);
     fprintf(fp, "\n");
   }
 
@@ -538,7 +546,7 @@ void LegacyHEFTContext::dump(int32_t NumDevices) {
     auto id_A = A.first->task_id;
     for (const auto &B : A.second) {
       auto id_B = B.first->task_id;
-      fprintf(fp, "%04d -> %04d : %10.4lf\n", id_A, id_B, B.second);
+      fprintf(fp, "%04d -> %04d : %14.8g\n", id_A, id_B, B.second);
     }
   }
 
@@ -645,9 +653,11 @@ void LegacyHEFTScheduler::scheduleGraph() {
       // opportunites
       dataTaskSuccessorRanks[Task->task_id].insert(SuccRank);
 
-      if (Ctx.CommunicationCost[Task][&Succ] > MaxCost &&
-          !isLegacyClassicalTask(Succ) && SuccRank != -1) {
-        MaxCost = Ctx.CommunicationCost[Task][&Succ];
+      const double Bytes = Ctx.CommunicationBytes[Task][&Succ];
+
+      if (Bytes > MaxCost &&
+          !isLegacyClassicalTask(Succ) && SuccRank > 0) {
+        MaxCost = Bytes;
         Rank = SuccRank;
       }
     }
