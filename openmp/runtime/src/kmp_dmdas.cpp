@@ -1559,6 +1559,27 @@ void RuntimeScheduler::update_priorities() {
 void RuntimeScheduler::recompute_priorities() { update_priorities(); }
 
 void RuntimeScheduler::submit(DMDASTask *task) {
+  // Locality coefficient in seconds per byte.
+  // Preserve the historical policy unless explicitly configured.
+  static const double locality_coef = []() -> double {
+    const char *value = getenv("OMPCLUSTER_DMDAS_LOCALITY_COEF");
+    if (!value)
+      return 1e-6;
+
+    char *end = nullptr;
+    double coef = std::strtod(value, &end);
+
+    if (end == value || *end != '\0' ||
+        !std::isfinite(coef) || coef < 0.0) {
+      fprintf(stderr,
+              "DMDAS: invalid OMPCLUSTER_DMDAS_LOCALITY_COEF=%s\n",
+              value);
+      std::abort();
+    }
+
+    return coef;
+  }();
+
   // update_priorities();
 
   RuntimeWorker *best_worker = nullptr;
@@ -1613,7 +1634,8 @@ void RuntimeScheduler::submit(DMDASTask *task) {
       }
     }
 
-    double score = cost - task->bottom_level - locality_bonus * 1e-6;
+    double score = cost - task->bottom_level -
+                   locality_bonus * locality_coef;
 
     if (getenv("OMPCLUSTER_DMDAS_PLACEMENT_DEBUG")) {
       fprintf(stderr,
