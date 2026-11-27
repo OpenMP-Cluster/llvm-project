@@ -561,6 +561,48 @@ struct MultiRegressionModel {
     }
   }
 
+  bool predict_strict(const std::vector<double> &features,
+                      double &prediction) const {
+    if (feature_count == 0 ||
+        features.size() != feature_count)
+      return false;
+
+    const size_t dim = feature_count + 1;
+
+    if (n < static_cast<int>(dim) ||
+        beta.size() != dim ||
+        !std::isfinite(sy) || sy <= 0.0)
+      return false;
+
+    bool has_model = false;
+
+    for (double coefficient : beta) {
+      if (!std::isfinite(coefficient))
+        return false;
+
+      if (std::abs(coefficient) > 1e-15)
+        has_model = true;
+    }
+
+    if (!has_model)
+      return false;
+
+    double raw = beta[0];
+
+    for (size_t i = 0; i < feature_count; ++i) {
+      if (!std::isfinite(features[i]))
+        return false;
+
+      raw += beta[i + 1] * features[i];
+    }
+
+    if (!std::isfinite(raw) || raw <= 0.0)
+      return false;
+
+    prediction = raw;
+    return true;
+  }
+
   double predict(const std::vector<double> &features) const {
     if (n == 0)
       return 0.004;
@@ -1009,6 +1051,27 @@ static bool perf_model_strict_enabled() {
   std::abort();
 }
 
+static void validate_strict_perf_configuration() {
+  if (!perf_model_strict_enabled())
+    return;
+
+  const char *training = getenv("OMPCLUSTER_PERF_MODEL_TRAINING");
+
+  if (training != nullptr && strcmp(training, "0") != 0) {
+    fprintf(stderr,
+            "PERF MODEL STRICT: training is not permitted\n");
+    std::abort();
+  }
+
+  const char *dir = getenv("OMPCLUSTER_PERF_MODEL_DIR");
+
+  if (dir == nullptr || dir[0] == '\0') {
+    fprintf(stderr,
+            "PERF MODEL STRICT: model directory is required\n");
+    std::abort();
+  }
+}
+
 int PerformanceModel::load_strict(const char *path) {
   constexpr size_t MaxFeatures = 64;
 
@@ -1370,6 +1433,8 @@ bool __kmp_legacy_perf_predict(int32_t task_id,
     return false;
 
   if (!g_legacy_perf_model_loaded) {
+    validate_strict_perf_configuration();
+
     std::string dir = get_perf_model_dir();
 
     if (dir.empty() ||
@@ -2265,6 +2330,10 @@ bool PerformanceModel::predict(uintptr_t model_id, int worker_id,
   if (it == models.end())
     return false;
 
+  if (perf_model_strict_enabled())
+    return it->second.predict_strict(
+        get_feature_values(features), prediction);
+
   prediction = it->second.predict(get_feature_values(features));
 
   return std::isfinite(prediction) && prediction >= 0.0;
@@ -2291,14 +2360,38 @@ double PerformanceModel::compute_cost(DMDASTask *task, RuntimeWorker *worker) {
 
   build_default_perf_features(task);
 
-  if (task->perf_features.empty())
-    return 10.0; // ton fallback actuel
+  const bool strict = perf_model_strict_enabled();
+
+  if (task->perf_features.empty()) {
+    if (strict) {
+      fprintf(stderr,
+              "DMDAS PERF MODEL STRICT: missing features "
+              "model=0x%lx worker=%d\n",
+              static_cast<unsigned long>(task->model_id),
+              worker->id);
+      std::abort();
+    }
+
+    return 10.0;
+  }
 
   double prediction = 0.0;
 
   if (!predict(task->model_id, worker->id,
-               task->perf_features, prediction))
+               task->perf_features, prediction)) {
+    if (strict) {
+      fprintf(stderr,
+              "DMDAS PERF MODEL STRICT: missing or invalid prediction "
+              "model=0x%lx worker=%d signature=%zu features=%zu\n",
+              static_cast<unsigned long>(task->model_id),
+              worker->id,
+              get_feature_signature(task->perf_features),
+              task->perf_features.values.size());
+      std::abort();
+    }
+
     return 0.004;
+  }
 
   return prediction;
 }
@@ -2327,7 +2420,8 @@ void PerformanceModel::record_execution(DMDASTask *task, RuntimeWorker *worker,
    * Test:
    * learn only during the first execution.
    */
-  if (!g_perf_model_frozen.load(std::memory_order_relaxed)) {
+  if (!perf_model_strict_enabled() &&
+      !g_perf_model_frozen.load(std::memory_order_relaxed)) {
 
     models[key].update(features, duration);
   }
@@ -2444,12 +2538,20 @@ void __kmp_dmdas_init(int /*nworkers*/) {
    * Start the persistent transfer workers used for asynchronous
    * data transfers.
    */
+  validate_strict_perf_configuration();
+
   g_transfer_executor.start(8);
 
   std::string perf_model_dir = get_perf_model_dir();
 
   if (!perf_model_dir.empty()) {
     int loaded = g_perf_model.load(perf_model_dir.c_str());
+
+    if (perf_model_strict_enabled() && loaded <= 0) {
+      fprintf(stderr,
+              "DMDAS PERF MODEL STRICT: cannot load calibrated model\n");
+      std::abort();
+    }
 
     if (loaded > 0) {
       /*
