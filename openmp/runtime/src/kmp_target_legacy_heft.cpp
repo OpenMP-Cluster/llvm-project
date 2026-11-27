@@ -12,6 +12,10 @@
 //===----------------------------------------------------------------------===//
 
 #include "kmp_target_legacy_heft.h"
+#include "kmp_dmdas.h"
+
+#include <cmath>
+#include <cstdlib>
 // #include "profiler.h"
 
 #include <algorithm>
@@ -32,8 +36,6 @@ LegacyHEFTContext::LegacyHEFTContext(LegacyScheduleMap &Schedule,
       NumThreads(1), TaskMap(TaskMap),
       Schedule(Schedule) /*, ProfileInfo({})*/ {
 
-  if (TaskMap != nullptr)
-    computeUpwardRanks();
   if (char *EnvStr = std::getenv("OMPCLUSTER_HEFT_COMM_COEF"))
     CommMultiplier = std::stod(EnvStr);
   if (char *EnvStr = std::getenv("OMPCLUSTER_HEFT_COMP_COST"))
@@ -45,6 +47,9 @@ LegacyHEFTContext::LegacyHEFTContext(LegacyScheduleMap &Schedule,
 
   if (char *EnvStr = std::getenv("OMPCLUSTER_NUM_EXEC_EVENT_HANDLERS"))
     NumThreads = std::stoi(EnvStr);
+
+  if (TaskMap != nullptr)
+    computeUpwardRanks();
 }
 
 void LegacyHEFTContext::computeUpwardRanks() {
@@ -223,11 +228,84 @@ double LegacyHEFTContext::computeAvgCommCost(const kmp_target_task_t &A,
   return CommMultiplier * TotalBytes;
 }
 
+
+// Costs used by augmented HEFT are expressed in seconds.
+static double calibrated_task_overhead(const char *name) {
+  const char *value = std::getenv(name);
+
+  if (!value)
+    return 0.0;
+
+  char *end = nullptr;
+  double cost = std::strtod(value, &end);
+
+  if (end == value || *end != '\0' ||
+      !std::isfinite(cost) || cost < 0.0) {
+    fprintf(stderr, "HEFT PERF MODEL: invalid %s=%s\n",
+            name, value);
+    std::abort();
+  }
+
+  return cost;
+}
+
+static double calibrated_compute_cost(
+    const kmp_target_task_t &Task, int device_id) {
+
+  if (isLegacyClassicalTask(Task))
+    return calibrated_task_overhead(
+        "OMPCLUSTER_HEFT_HOST_TASK_COST");
+
+  if (isLegacyTargetDataTask(Task))
+    return calibrated_task_overhead(
+        "OMPCLUSTER_HEFT_DATA_TASK_COST");
+
+  double prediction = 0.0;
+
+  if (device_id < 0 ||
+      !__kmp_legacy_perf_predict(
+          Task.task_id,
+          Task.target_data.outlined_fn_id,
+          device_id,
+          prediction)) {
+    fprintf(stderr,
+            "HEFT PERF MODEL: missing prediction "
+            "task=%d device=%d\n",
+            Task.task_id, device_id);
+    std::abort();
+  }
+
+  return prediction;
+}
+
 double LegacyHEFTContext::computeAvgCompCost(const kmp_target_task_t &Task) {
   // If computation cost was already computed, then use the cached value.
   auto It = ComputationCost.find(&Task);
   if (It != ComputationCost.end()) {
     return It->second;
+  }
+
+  if (__kmp_legacy_perf_enabled()) {
+    if (isLegacyClassicalTask(Task) ||
+        isLegacyTargetDataTask(Task))
+      return ComputationCost[&Task] =
+                 calibrated_compute_cost(Task, -1);
+
+    const int NumDevices = omp_get_num_devices();
+
+    if (NumDevices <= 0) {
+      fprintf(stderr,
+              "HEFT PERF MODEL: no available devices\n");
+      std::abort();
+    }
+
+    double TotalCost = 0.0;
+
+    for (int D = 0; D < NumDevices; ++D)
+      TotalCost += calibrated_compute_cost(Task, D);
+
+    return ComputationCost[&Task] =
+               TotalCost / NumDevices;
   }
 
   return ComputationCost[&Task] =
@@ -236,9 +314,9 @@ double LegacyHEFTContext::computeAvgCompCost(const kmp_target_task_t &Task) {
 
 double LegacyHEFTContext::computeCompCost(const kmp_target_task_t &Task,
                                           LegacyDeviceId Device) {
-  // FIXME: the actual rank of the task is not being taken into account.
-  // Therefore we are assuming the the task takes the same amount of time to be
-  // computed independent of the device it is scheduled.
+  if (__kmp_legacy_perf_enabled())
+    return calibrated_compute_cost(Task, Device.Rank - 1);
+
   return computeAvgCompCost(Task);
 }
 
