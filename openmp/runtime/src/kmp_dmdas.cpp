@@ -224,6 +224,8 @@ class RuntimeDataManager {
 public:
   RuntimeData &get(void *addr, size_t size);
 
+  bool has_known_valid_copy(void *addr, size_t bytes) const;
+
   bool has_valid_copy(RuntimeData &, RuntimeNode *);
 
   RuntimeNode *source(RuntimeData &, RuntimeNode *);
@@ -1551,6 +1553,20 @@ RuntimeData &RuntimeDataManager::get(void *addr, size_t size) {
 
   return data;
 }
+bool RuntimeDataManager::has_known_valid_copy(
+    void *addr, size_t bytes) const {
+  auto it = data_map.find(addr);
+
+  if (it == data_map.end() || it->second.size < bytes)
+    return false;
+
+  for (const auto &copy : it->second.copies)
+    if (copy.state == RuntimeCopy::VALID)
+      return true;
+
+  return false;
+}
+
 bool RuntimeDataManager::has_valid_copy(RuntimeData &data, RuntimeNode *node) {
   for (auto &copy : data.copies) {
     if (copy.node == node && copy.state == RuntimeCopy::VALID)
@@ -1736,12 +1752,24 @@ static double host_transfer_cost(DMDASTask *task,
     void *addr = target->args[i];
     size_t bytes = static_cast<size_t>(target->arg_sizes[i]);
 
-    auto &data = g_data_manager.get(addr, bytes);
+    bool covered_by_dependency = false;
 
-    // Ordinary mappings with a known valid device copy are
-    // handled by the existing inter-device communication model.
+    for (size_t D = 0; D < task->deps.size(); ++D) {
+      const auto &dep = task->deps[D];
+
+      if (dep.flags.in &&
+          reinterpret_cast<void *>(dep.base_addr) == addr &&
+          task->dep_sizes[D] >= bytes) {
+        covered_by_dependency = true;
+        break;
+      }
+    }
+
+    // Only exclude ordinary mappings covered by the dependency
+    // transfer model. This query must not mutate data_map.
     if (!(type & MapAlways) &&
-        g_data_manager.source(data, worker->node))
+        covered_by_dependency &&
+        g_data_manager.has_known_valid_copy(addr, bytes))
       continue;
 
     // Avoid counting identical mapped regions twice.
@@ -1787,6 +1815,16 @@ void RuntimeScheduler::submit(DMDASTask *task) {
 
   double best_score = DBL_MAX;
   double best_cost = 0.0;
+
+  // Register input regions once before evaluating candidates.
+  for (size_t I = 0; I < task->deps.size(); ++I) {
+    const auto &dep = task->deps[I];
+
+    if (dep.flags.in)
+      g_data_manager.get(
+          reinterpret_cast<void *>(dep.base_addr),
+          task->dep_sizes[I]);
+  }
 
   for (auto &worker : g_workers) {
 
@@ -1909,6 +1947,12 @@ void RuntimeScheduler::submit(DMDASTask *task) {
             task->perf_features.values.size(), best_worker->id,
             best_worker->device_id, best_worker->device_type, best_cost,
             best_score);
+  }
+
+  if (!best_worker) {
+    fprintf(stderr, "DMDAS: no valid worker for task %d\n",
+            task->instance_id);
+    std::abort();
   }
 
   if (task->model_id != 0 && task->transfers.empty()) {
