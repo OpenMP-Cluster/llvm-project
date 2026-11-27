@@ -668,6 +668,7 @@ public:
   void record_execution(DMDASTask *, RuntimeWorker *, double duration);
 
   int load(const char *path);
+  int load_strict(const char *path);
   void save(const char *path);
   void save_sample(const char *path, DMDASTask *task, RuntimeWorker *worker,
                    double duration);
@@ -993,7 +994,165 @@ void PerformanceModel::save_sample(const char *path, DMDASTask *task,
     fprintf(stderr, "PERF SAMPLE FILE: cannot save sample\n");
 }
 
+// Strict loading is opt-in to preserve historical training behaviour.
+static bool perf_model_strict_enabled() {
+  const char *value = getenv("OMPCLUSTER_PERF_MODEL_STRICT");
+
+  if (value == nullptr || std::string(value) == "0")
+    return false;
+
+  if (std::string(value) == "1")
+    return true;
+
+  fprintf(stderr,
+          "PERF MODEL: invalid OMPCLUSTER_PERF_MODEL_STRICT\n");
+  std::abort();
+}
+
+int PerformanceModel::load_strict(const char *path) {
+  constexpr size_t MaxFeatures = 64;
+
+  std::string contents;
+
+  if (!read_perf_file(path, contents)) {
+    fprintf(stderr, "PERF MODEL STRICT: cannot read model file\n");
+    return 0;
+  }
+
+  // Do not mutate the active model until every entry is validated.
+  decltype(models) staged;
+
+  std::istringstream file(contents);
+  std::string line;
+  size_t line_number = 0;
+
+  auto reject = [&](const char *reason) -> int {
+    fprintf(stderr,
+            "PERF MODEL STRICT: line=%zu rejected: %s\n",
+            line_number, reason);
+    return 0;
+  };
+
+  while (std::getline(file, line)) {
+    ++line_number;
+
+    const size_t first = line.find_first_not_of(" \t\r");
+
+    if (first == std::string::npos || line[first] == '#')
+      continue;
+
+    std::istringstream iss(line);
+
+    PerfModelKey key{};
+    MultiRegressionModel model{};
+
+    size_t xtx_count = 0;
+    size_t xty_count = 0;
+    size_t beta_count = 0;
+
+    if (!(iss >> std::hex >> key.model_id >> std::dec
+              >> key.worker_id >> key.feature_signature
+              >> key.feature_count >> model.n >> model.sy
+              >> xtx_count))
+      return reject("invalid header");
+
+    if (key.model_id == 0 || key.worker_id < 0)
+      return reject("invalid model identity");
+
+    if (key.feature_count == 0 ||
+        key.feature_count > MaxFeatures)
+      return reject("invalid feature count");
+
+    const size_t dim = key.feature_count + 1;
+
+    if (model.n < static_cast<int>(dim))
+      return reject("insufficient observations");
+
+    if (!std::isfinite(model.sy) || model.sy <= 0.0)
+      return reject("invalid duration sum");
+
+    if (xtx_count != dim * dim)
+      return reject("invalid XTX dimensions");
+
+    model.feature_count = key.feature_count;
+
+    model.xtx.resize(xtx_count);
+
+    for (double &value : model.xtx) {
+      if (!(iss >> value) || !std::isfinite(value))
+        return reject("invalid XTX value");
+    }
+
+    if (!(iss >> xty_count) || xty_count != dim)
+      return reject("invalid XTy dimensions");
+
+    model.xty.resize(xty_count);
+
+    for (double &value : model.xty) {
+      if (!(iss >> value) || !std::isfinite(value))
+        return reject("invalid XTy value");
+    }
+
+    if (!(iss >> beta_count) || beta_count != dim)
+      return reject("invalid beta dimensions");
+
+    model.beta.resize(beta_count);
+
+    bool has_model = false;
+
+    for (double &value : model.beta) {
+      if (!(iss >> value) || !std::isfinite(value))
+        return reject("invalid regression coefficient");
+
+      if (std::abs(value) > 1e-15)
+        has_model = true;
+    }
+
+    if (!has_model)
+      return reject("missing fitted coefficients");
+
+    iss >> std::ws;
+
+    if (!iss.eof())
+      return reject("unexpected trailing data");
+
+    // The intercept column consists of ones.
+    if (model.xtx[0] != static_cast<double>(model.n))
+      return reject("inconsistent observation count");
+
+    // Verify that the regression system is identifiable.
+    // Preserve the original stored coefficients.
+    std::vector<double> solution;
+
+    if (!MultiRegressionModel::solve_linear_system(
+            model.xtx, model.xty, solution))
+      return reject("singular regression system");
+
+    for (double value : solution) {
+      if (!std::isfinite(value))
+        return reject("non-finite regression solution");
+    }
+
+    if (!staged.emplace(key, std::move(model)).second)
+      return reject("duplicate model key");
+  }
+
+  if (staged.empty())
+    return reject("empty model");
+
+  const int loaded = static_cast<int>(staged.size());
+
+  models.swap(staged);
+
+  printf("PERF MODEL STRICT: loaded %d entries\n", loaded);
+
+  return loaded;
+}
+
 int PerformanceModel::load(const char *path) {
+  if (perf_model_strict_enabled())
+    return load_strict(path);
+
   if (path == nullptr || path[0] == '\0')
     return 0;
 
