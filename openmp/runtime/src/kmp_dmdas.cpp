@@ -1147,7 +1147,12 @@ static PerformanceModel g_legacy_perf_model;
 
 static bool g_legacy_perf_model_loaded = false;
 
-static std::unordered_map<int32_t, PerfFeatures>
+struct LegacyPerfEntry {
+  PerfFeatures features;
+  size_t references = 1;
+};
+
+static std::unordered_map<int32_t, LegacyPerfEntry>
     g_legacy_perf_features;
 
 bool __kmp_legacy_perf_enabled() {
@@ -1163,15 +1168,41 @@ void __kmp_legacy_perf_capture(int32_t task_id, int gtid) {
   if (it == g_pending_perf_features.end())
     return;
 
-  if (__kmp_legacy_perf_enabled())
-    g_legacy_perf_features[task_id] = std::move(it->second);
+  if (__kmp_legacy_perf_enabled()) {
+    if (g_legacy_perf_features.count(task_id)) {
+      fprintf(stderr,
+              "HEFT PERF MODEL: duplicate task id %d\n", task_id);
+      std::abort();
+    }
+
+    LegacyPerfEntry entry;
+    entry.features = std::move(it->second);
+
+    g_legacy_perf_features.emplace(task_id, std::move(entry));
+  }
 
   g_pending_perf_features.erase(it);
 }
 
+void __kmp_legacy_perf_retain(int32_t task_id) {
+  std::lock_guard<std::mutex> lock(dmdas_mutex);
+
+  auto it = g_legacy_perf_features.find(task_id);
+
+  if (it != g_legacy_perf_features.end())
+    ++it->second.references;
+}
+
 void __kmp_legacy_perf_release(int32_t task_id) {
   std::lock_guard<std::mutex> lock(dmdas_mutex);
-  g_legacy_perf_features.erase(task_id);
+
+  auto it = g_legacy_perf_features.find(task_id);
+
+  if (it == g_legacy_perf_features.end())
+    return;
+
+  if (--it->second.references == 0)
+    g_legacy_perf_features.erase(it);
 }
 
 bool __kmp_legacy_perf_predict(int32_t task_id,
@@ -1204,7 +1235,7 @@ bool __kmp_legacy_perf_predict(int32_t task_id,
   return g_legacy_perf_model.predict(
       get_stable_model_id(outlined_fn_id),
       device_id,
-      it->second,
+      it->second.features,
       prediction);
 }
 

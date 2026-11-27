@@ -427,6 +427,8 @@ void __kmpc_remove_root_target_task(kmp_int32 task_id) {
   }
   thread_free(thread, task.deps);
 
+  __kmp_legacy_perf_release(task_id);
+
   gcontext->active_tasks.erase(task_id);
 
   bool graph_became_empty = gcontext->active_tasks.empty();
@@ -474,6 +476,8 @@ kmp_target_task_map_t *__kmpc_target_task_map_create() {
     // Copy task data
     kmp_target_task_t &user_task = user_map->tasks[task_idx++];
     user_task = source_task;
+
+    __kmp_legacy_perf_retain(user_task.task_id);
 
     user_task.successors = nullptr;
     user_task.predecessors = nullptr;
@@ -527,6 +531,8 @@ void __kmpc_target_task_map_free(kmp_target_task_map_t *task_map) {
 
   for (int i = 0; i < task_map->num_tasks; ++i) {
     kmp_target_task_t &task = task_map->tasks[i];
+
+    __kmp_legacy_perf_release(task.task_id);
 
     thread_free(nullptr, task.deps);
 

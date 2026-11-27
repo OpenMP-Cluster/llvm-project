@@ -52,6 +52,8 @@ bool __kmp_legacy_perf_enabled();
 
 void __kmp_legacy_perf_capture(int32_t task_id, int gtid);
 
+void __kmp_legacy_perf_retain(int32_t task_id);
+
 void __kmp_legacy_perf_release(int32_t task_id);
 
 bool __kmp_legacy_perf_predict(int32_t task_id,
