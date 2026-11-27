@@ -660,6 +660,11 @@ struct PerfModelKeyHash {
 
 class PerformanceModel {
 public:
+
+  bool predict(uintptr_t model_id, int worker_id,
+               const PerfFeatures &features,
+               double &prediction);
+
   double compute_cost(DMDASTask *, RuntimeWorker *);
 
   double transfer_cost(RuntimeData *, RuntimeWorker *);
@@ -1944,6 +1949,31 @@ static void build_default_perf_features(DMDASTask *task) {
   task->perf_features.add(PerfFeatureKind::DATA_BYTES, data_bytes);
 }
 
+
+// Shared prediction path, independent of scheduler task structures.
+bool PerformanceModel::predict(uintptr_t model_id, int worker_id,
+                               const PerfFeatures &features,
+                               double &prediction) {
+  if (model_id == 0 || features.empty())
+    return false;
+
+  PerfModelKey key{
+      model_id,
+      worker_id,
+      get_feature_signature(features),
+      features.values.size()
+  };
+
+  auto it = models.find(key);
+
+  if (it == models.end())
+    return false;
+
+  prediction = it->second.predict(get_feature_values(features));
+
+  return std::isfinite(prediction) && prediction >= 0.0;
+}
+
 double PerformanceModel::compute_cost(DMDASTask *task, RuntimeWorker *worker) {
 
   /*
@@ -1968,17 +1998,11 @@ double PerformanceModel::compute_cost(DMDASTask *task, RuntimeWorker *worker) {
   if (task->perf_features.empty())
     return 10.0; // ton fallback actuel
 
-  std::vector<double> features = get_feature_values(task->perf_features);
+  double prediction = 0.0;
 
-  size_t feature_signature = get_feature_signature(task->perf_features);
-
-  PerfModelKey key{task->model_id, worker->id, feature_signature,
-                   task->perf_features.values.size()};
-
-  auto model_it = models.find(key);
-
-  double prediction =
-      (model_it == models.end()) ? 0.004 : model_it->second.predict(features);
+  if (!predict(task->model_id, worker->id,
+               task->perf_features, prediction))
+    return 0.004;
 
   return prediction;
 }
