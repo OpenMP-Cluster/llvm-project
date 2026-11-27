@@ -6,6 +6,7 @@
 #include <queue>
 #include <condition_variable>
 #include "kmp_dmdas.h"
+#include "kmp_ompc_comm_model.h"
 
 #include <vector>
 #include <unordered_map>
@@ -154,14 +155,7 @@ struct RuntimeNode {
    *       S.latency[D.id] +
    *       bytes / S.bandwidth[D.id]
    */
-  std::vector<double> bandwidth;
-
-  std::vector<double> latency;
-
-  // Optional second communication regime.
-  std::vector<double> threshold;
-  std::vector<double> large_bandwidth;
-  std::vector<double> large_latency;
+  std::vector<ompc::CommunicationModel> communication;
 };
 
 static double transfer_time(RuntimeNode *src, RuntimeNode *dst, size_t bytes);
@@ -2142,32 +2136,20 @@ void PerformanceModel::record_execution(DMDASTask *task, RuntimeWorker *worker,
   }
 }
 
-static double transfer_time(RuntimeNode *src, RuntimeNode *dst, size_t bytes) {
+static double transfer_time(RuntimeNode *src,
+                            RuntimeNode *dst, size_t bytes) {
   if (src == dst)
     return 0.0;
 
-  if (dst->id < 0 || static_cast<size_t>(dst->id) >= src->bandwidth.size())
-    return 0.0;
-
-  double bandwidth = src->bandwidth[dst->id];
-
-  double latency = src->latency[dst->id];
-
-  if (src->threshold[dst->id] > 0.0 &&
-      static_cast<double>(bytes) > src->threshold[dst->id]) {
-    bandwidth = src->large_bandwidth[dst->id];
-    latency = src->large_latency[dst->id];
-  }
-
-  if (!std::isfinite(bandwidth) || bandwidth <= 0.0 ||
-      !std::isfinite(latency) || latency < 0.0) {
+  if (dst->id < 0 ||
+      static_cast<size_t>(dst->id) >= src->communication.size()) {
     fprintf(stderr,
-            "DMDAS: invalid communication model for %d -> %d\n",
-            src->id, dst->id);
+            "DMDAS: invalid destination device %d\n",
+            dst->id);
     std::abort();
   }
 
-  return latency + static_cast<double>(bytes) / bandwidth;
+  return src->communication[dst->id].seconds(bytes);
 }
 
 double RuntimeDataManager::transfer_cost(RuntimeData &data, RuntimeNode *node) {
@@ -2225,17 +2207,6 @@ void __kmp_dmdas_init(int /*nworkers*/) {
   g_workers.resize(ndevices);
   g_nodes.resize(ndevices);
 
-  double default_bandwidth = 1.0e9;
-  double default_latency = 0.0;
-
-  if (const char *env = getenv("OMPCLUSTER_DMDAS_BANDWIDTH")) {
-    default_bandwidth = atof(env);
-  }
-
-  if (const char *env = getenv("OMPCLUSTER_DMDAS_LATENCY")) {
-    default_latency = atof(env);
-  }
-
   for (int device = 0; device < ndevices; ++device) {
 
     RuntimeNode &node = g_nodes[device];
@@ -2243,77 +2214,11 @@ void __kmp_dmdas_init(int /*nworkers*/) {
     RuntimeWorker &worker = g_workers[device];
 
     node.id = device;
-    node.bandwidth.assign(ndevices, default_bandwidth);
-    node.latency.assign(ndevices, default_latency);
+    node.communication.resize(ndevices);
 
-    node.threshold.assign(ndevices, 0.0);
-    node.large_bandwidth.assign(ndevices, default_bandwidth);
-    node.large_latency.assign(ndevices, default_latency);
-
-    /*
-     * Communication parameters can be overridden for each
-     * directional device pair:
-     *
-     * OMPCLUSTER_DMDAS_BANDWIDTH_<SRC>_<DST>
-     * OMPCLUSTER_DMDAS_LATENCY_<SRC>_<DST>
-     */
-    for (int dst = 0; dst < ndevices; ++dst) {
-      if (dst == device) {
-        node.bandwidth[dst] = default_bandwidth;
-        node.latency[dst] = 0.0;
-        continue;
-      }
-
-      char name[128];
-
-      snprintf(name, sizeof(name), "OMPCLUSTER_DMDAS_BANDWIDTH_%d_%d", device,
-               dst);
-
-      if (const char *env = getenv(name))
-        node.bandwidth[dst] = atof(env);
-
-      snprintf(name, sizeof(name), "OMPCLUSTER_DMDAS_LATENCY_%d_%d", device,
-               dst);
-
-      if (const char *env = getenv(name))
-        node.latency[dst] = atof(env);
-
-      auto read_parameter = [&](const char *key,
-                                double fallback,
-                                bool positive) {
-        snprintf(name, sizeof(name),
-                 "OMPCLUSTER_DMDAS_%s_%d_%d",
-                 key, device, dst);
-
-        const char *value = getenv(name);
-        if (!value)
-          return fallback;
-
-        char *end = nullptr;
-        double result = std::strtod(value, &end);
-
-        if (end == value || *end != '\0' ||
-            !std::isfinite(result) || result < 0.0 ||
-            (positive && result == 0.0)) {
-          fprintf(stderr, "DMDAS: invalid %s=%s\n",
-                  name, value);
-          std::abort();
-        }
-
-        return result;
-      };
-
-      node.threshold[dst] =
-          read_parameter("THRESHOLD", 0.0, false);
-
-      node.large_bandwidth[dst] =
-          read_parameter("LARGE_BANDWIDTH",
-                         node.bandwidth[dst], true);
-
-      node.large_latency[dst] =
-          read_parameter("LARGE_LATENCY",
-                         node.latency[dst], false);
-    }
+    for (int dst = 0; dst < ndevices; ++dst)
+      node.communication[dst] =
+          ompc::CommunicationModel::from_environment(device, dst);
 
     node.workers.clear();
 
