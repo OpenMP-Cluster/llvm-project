@@ -157,6 +157,11 @@ struct RuntimeNode {
   std::vector<double> bandwidth;
 
   std::vector<double> latency;
+
+  // Optional second communication regime.
+  std::vector<double> threshold;
+  std::vector<double> large_bandwidth;
+  std::vector<double> large_latency;
 };
 
 static double transfer_time(RuntimeNode *src, RuntimeNode *dst, size_t bytes);
@@ -2025,8 +2030,19 @@ static double transfer_time(RuntimeNode *src, RuntimeNode *dst, size_t bytes) {
 
   double latency = src->latency[dst->id];
 
-  if (bandwidth <= 0.0)
-    return 0.0;
+  if (src->threshold[dst->id] > 0.0 &&
+      static_cast<double>(bytes) > src->threshold[dst->id]) {
+    bandwidth = src->large_bandwidth[dst->id];
+    latency = src->large_latency[dst->id];
+  }
+
+  if (!std::isfinite(bandwidth) || bandwidth <= 0.0 ||
+      !std::isfinite(latency) || latency < 0.0) {
+    fprintf(stderr,
+            "DMDAS: invalid communication model for %d -> %d\n",
+            src->id, dst->id);
+    std::abort();
+  }
 
   return latency + static_cast<double>(bytes) / bandwidth;
 }
@@ -2107,6 +2123,10 @@ void __kmp_dmdas_init(int /*nworkers*/) {
     node.bandwidth.assign(ndevices, default_bandwidth);
     node.latency.assign(ndevices, default_latency);
 
+    node.threshold.assign(ndevices, 0.0);
+    node.large_bandwidth.assign(ndevices, default_bandwidth);
+    node.large_latency.assign(ndevices, default_latency);
+
     /*
      * Communication parameters can be overridden for each
      * directional device pair:
@@ -2134,6 +2154,42 @@ void __kmp_dmdas_init(int /*nworkers*/) {
 
       if (const char *env = getenv(name))
         node.latency[dst] = atof(env);
+
+      auto read_parameter = [&](const char *key,
+                                double fallback,
+                                bool positive) {
+        snprintf(name, sizeof(name),
+                 "OMPCLUSTER_DMDAS_%s_%d_%d",
+                 key, device, dst);
+
+        const char *value = getenv(name);
+        if (!value)
+          return fallback;
+
+        char *end = nullptr;
+        double result = std::strtod(value, &end);
+
+        if (end == value || *end != '\0' ||
+            !std::isfinite(result) || result < 0.0 ||
+            (positive && result == 0.0)) {
+          fprintf(stderr, "DMDAS: invalid %s=%s\n",
+                  name, value);
+          std::abort();
+        }
+
+        return result;
+      };
+
+      node.threshold[dst] =
+          read_parameter("THRESHOLD", 0.0, false);
+
+      node.large_bandwidth[dst] =
+          read_parameter("LARGE_BANDWIDTH",
+                         node.bandwidth[dst], true);
+
+      node.large_latency[dst] =
+          read_parameter("LARGE_LATENCY",
+                         node.latency[dst], false);
     }
 
     node.workers.clear();
