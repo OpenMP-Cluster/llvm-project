@@ -11,6 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "kmp.h"
+#include "kmp_dmdas.h"
 
 #include <cassert>
 #include <cstdint>
@@ -287,6 +288,9 @@ void __kmpc_add_target_task_with_deps(
   new_task.is_target_task = (taskdata->td_target_info != nullptr);
   if (new_task.is_target_task) {
     new_task.target_data = *(taskdata->td_target_info);
+
+    if (new_task.target_data.outlined_fn_id != nullptr)
+      __kmp_legacy_perf_capture(task_id, gtid);
   }
 
   // Process dependencies
