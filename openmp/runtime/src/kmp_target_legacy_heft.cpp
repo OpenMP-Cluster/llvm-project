@@ -371,7 +371,7 @@ double LegacyHEFTContext::computeAvgCommCost(const kmp_target_task_t &A,
     }
   }
 
-  CommunicationCost[&A][&B] = TotalBytes;
+  CommunicationCost[&A][&B] = CommMultiplier * TotalBytes;
 
   DP("[HEFT] Dependency `%d -> %d` has average cost: %lf KB\n", A.task_id,
      B.task_id, TotalBytes / 1024.0);
