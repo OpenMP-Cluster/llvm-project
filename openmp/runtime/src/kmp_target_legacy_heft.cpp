@@ -13,6 +13,9 @@
 
 #include "kmp_target_legacy_heft.h"
 #include "kmp_dmdas.h"
+#include "kmp_ompc_comm_model.h"
+
+#include <unordered_set>
 
 #include <cmath>
 #include <cstdlib>
@@ -181,6 +184,119 @@ void LegacyHEFTContext::setTaskMap(kmp_target_task_map_t *NewTaskMap) {
   TaskMap = NewTaskMap;
 }
 
+
+// Estimate the payloads carried by an actual producer-consumer edge.
+// Keep each buffer separate because transfer latency is per operation.
+static std::vector<size_t> calibrated_edge_payloads(
+    const kmp_target_task_t &A,
+    const kmp_target_task_t &B) {
+
+  std::vector<size_t> payloads;
+
+  if (!A.is_target_task || !B.is_target_task ||
+      B.target_data.outlined_fn_id == nullptr)
+    return payloads;
+
+  constexpr kmp_int64 Literal = 0x100;
+
+  std::unordered_set<void *> seen;
+
+  for (int32_t I = 0; I < A.target_data.num_args; ++I) {
+    void *base = A.target_data.args_base[I];
+    void *addr = A.target_data.args[I];
+
+    if (!base || !addr ||
+        A.target_data.arg_sizes[I] <= 0 ||
+        (A.target_data.arg_types[I] & Literal))
+      continue;
+
+    bool carries_dependency = false;
+
+    for (int32_t SD = 0;
+         SD < A.num_deps && !carries_dependency; ++SD) {
+
+      if (!A.deps[SD].dep_type.out ||
+          reinterpret_cast<void *>(A.deps[SD].addr) != base)
+        continue;
+
+      for (int32_t DD = 0; DD < B.num_deps; ++DD) {
+        if (B.deps[DD].dep_type.in &&
+            A.deps[SD].addr == B.deps[DD].addr) {
+          carries_dependency = true;
+          break;
+        }
+      }
+    }
+
+    if (!carries_dependency)
+      continue;
+
+    for (int32_t J = 0; J < B.target_data.num_args; ++J) {
+      if (base != B.target_data.args_base[J])
+        continue;
+
+      if (seen.insert(addr).second)
+        payloads.push_back(
+            static_cast<size_t>(A.target_data.arg_sizes[I]));
+
+      break;
+    }
+  }
+
+  return payloads;
+}
+
+static const std::vector<std::vector<ompc::CommunicationModel>> &
+calibrated_communication_matrix() {
+
+  static const auto matrix = [] {
+    const int N = omp_get_num_devices();
+
+    if (N <= 0) {
+      fprintf(stderr, "HEFT COMM MODEL: no devices\n");
+      std::abort();
+    }
+
+    std::vector<std::vector<ompc::CommunicationModel>> result(
+        N, std::vector<ompc::CommunicationModel>(N));
+
+    for (int S = 0; S < N; ++S)
+      for (int D = 0; D < N; ++D)
+        result[S][D] =
+            ompc::CommunicationModel::from_environment(S, D);
+
+    return result;
+  }();
+
+  return matrix;
+}
+
+static double calibrated_transfer_cost(
+    const std::vector<size_t> &payloads,
+    int src, int dst) {
+
+  if (src == dst || payloads.empty())
+    return 0.0;
+
+  const auto &matrix = calibrated_communication_matrix();
+
+  if (src < 0 || dst < 0 ||
+      static_cast<size_t>(src) >= matrix.size() ||
+      static_cast<size_t>(dst) >= matrix.size()) {
+    fprintf(stderr,
+            "HEFT COMM MODEL: invalid pair %d -> %d\n",
+            src, dst);
+    std::abort();
+  }
+
+  double cost = 0.0;
+
+  for (size_t bytes : payloads)
+    cost += matrix[src][dst].seconds(bytes);
+
+  return cost;
+}
+
 double LegacyHEFTContext::computeCommCost(const kmp_target_task_t &A,
                                           LegacyDeviceId DeviceA,
                                           const kmp_target_task_t &B,
@@ -190,8 +306,17 @@ double LegacyHEFTContext::computeCommCost(const kmp_target_task_t &A,
   if (DeviceA.Rank == DeviceB.Rank)
     return 0.0;
 
-  // FIXME: take actual bandwidth between RankA and RankB into consideration
-  // instead of just using the average cost.
+  if (__kmp_legacy_perf_enabled()) {
+    // Host and deferred data tasks are not GPU-to-GPU transfers.
+    if (DeviceA.Rank <= 0 || DeviceB.Rank <= 0)
+      return 0.0;
+
+    return calibrated_transfer_cost(
+        calibrated_edge_payloads(A, B),
+        DeviceA.Rank - 1,
+        DeviceB.Rank - 1);
+  }
+
   return computeAvgCommCost(A, B);
 }
 
@@ -208,6 +333,32 @@ double LegacyHEFTContext::computeAvgCommCost(const kmp_target_task_t &A,
     if (ItB != ItA->second.end()) {
       return ItB->second;
     }
+  }
+
+  if (__kmp_legacy_perf_enabled()) {
+    const auto payloads = calibrated_edge_payloads(A, B);
+
+    if (payloads.empty())
+      return CommunicationCost[&A][&B] = 0.0;
+
+    const auto &matrix = calibrated_communication_matrix();
+    const int N = static_cast<int>(matrix.size());
+
+    double total = 0.0;
+    size_t pairs = 0;
+
+    for (int S = 0; S < N; ++S) {
+      for (int D = 0; D < N; ++D) {
+        if (S == D)
+          continue;
+
+        total += calibrated_transfer_cost(payloads, S, D);
+        ++pairs;
+      }
+    }
+
+    return CommunicationCost[&A][&B] =
+        pairs ? total / static_cast<double>(pairs) : 0.0;
   }
 
   // Look for arguments which are common between tasks A and B and accumulate
