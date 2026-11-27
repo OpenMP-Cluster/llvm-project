@@ -227,7 +227,7 @@ public:
 
   bool has_valid_copy(RuntimeData &, RuntimeNode *);
 
-  RuntimeNode *source(RuntimeData &);
+  RuntimeNode *source(RuntimeData &, RuntimeNode *);
 
   double transfer_cost(RuntimeData &, RuntimeNode *);
 
@@ -1481,14 +1481,7 @@ void RuntimeDataManager::write(RuntimeData &data, RuntimeNode *node) {
 
 void RuntimeDataManager::read(RuntimeData &data, RuntimeNode *node) {
   if (!has_valid_copy(data, node)) {
-    RuntimeNode *src = nullptr;
-
-    for (auto &copy : data.copies) {
-      if (copy.state == RuntimeCopy::VALID) {
-        src = copy.node;
-        break;
-      }
-    }
+    RuntimeNode *src = source(data, node);
 
     if (src) {
       g_transfer_manager.submit(&data, src, node);
@@ -1496,16 +1489,28 @@ void RuntimeDataManager::read(RuntimeData &data, RuntimeNode *node) {
   }
 }
 
-RuntimeNode *RuntimeDataManager::source(RuntimeData &data) {
+RuntimeNode *RuntimeDataManager::source(RuntimeData &data,
+                                        RuntimeNode *dst) {
+  RuntimeNode *best_src = nullptr;
+  double best_cost = DBL_MAX;
 
   for (auto &copy : data.copies) {
-    if (copy.state == RuntimeCopy::VALID) {
+    if (copy.state != RuntimeCopy::VALID)
+      continue;
 
-      return copy.node;
+    // Prefer an existing valid copy on the destination.
+    if (copy.node == dst)
+      return dst;
+
+    double cost = transfer_time(copy.node, dst, data.size);
+
+    if (best_src == nullptr || cost < best_cost) {
+      best_src = copy.node;
+      best_cost = cost;
     }
   }
 
-  return nullptr;
+  return best_src;
 }
 
 void RuntimeScheduler::insert_sorted(RuntimeWorker *worker, DMDASTask *task) {
@@ -1615,7 +1620,7 @@ void RuntimeScheduler::submit(DMDASTask *task) {
               worker.node);
        */
 
-      RuntimeNode *src = g_data_manager.source(data);
+      RuntimeNode *src = g_data_manager.source(data, worker.node);
 
       /*
        * If no proxy owns a copy, the data is still on the host.
@@ -1726,7 +1731,7 @@ void RuntimeScheduler::submit(DMDASTask *task) {
         continue;
       }
 
-      RuntimeNode *src = g_data_manager.source(data);
+      RuntimeNode *src = g_data_manager.source(data, best_worker->node);
 
       if (src != nullptr) {
 
@@ -1930,18 +1935,12 @@ static double transfer_time(RuntimeNode *src, RuntimeNode *dst, size_t bytes) {
 }
 
 double RuntimeDataManager::transfer_cost(RuntimeData &data, RuntimeNode *node) {
-  double best = DBL_MAX;
+  RuntimeNode *src = source(data, node);
 
-  for (auto &copy : data.copies) {
-    if (copy.state != RuntimeCopy::VALID)
-      continue;
+  if (src == nullptr)
+    return DBL_MAX;
 
-    double cost = transfer_time(copy.node, node, data.size);
-
-    best = std::min(best, cost);
-  }
-
-  return best;
+  return transfer_time(src, node, data.size);
 }
 
 void RuntimeScheduler::task_completed(DMDASTask *task) {
