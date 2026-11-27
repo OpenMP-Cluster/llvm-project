@@ -77,8 +77,8 @@ double LegacyHEFTContext::computeEST(LegacyTaskPtr Task,
   // Iterate over predecessors
   for (const auto &Pred : Predecessors(Task)) {
 
-    // Ignore deferred tasks for now
-    if (isDeferredTask(*Task))
+    // Deferred predecessors are placed in the second scheduling pass.
+    if (isDeferredTask(Pred))
       continue;
 
     assert(Schedule.count(Pred.task_id) == 1 &&
@@ -140,8 +140,9 @@ double LegacyHEFTContext::scheduleTaskOnBestRank(LegacyTaskPtr Task) {
 
 void LegacyHEFTContext::forceScheduleTask(LegacyTaskPtr Task,
                                           LegacyDeviceId Device) {
+  computeEST(Task, Device);
   computeEFT(Task, Device);
-  scheduleTaskOnBestRank(Task);
+  DeviceAvail[Device] = scheduleTask(Task, Device);
 }
 
 void LegacyHEFTContext::deferTask(LegacyTaskPtr Task) {
@@ -151,9 +152,16 @@ void LegacyHEFTContext::deferTask(LegacyTaskPtr Task) {
 }
 
 LegacyPriorityQueue LegacyHEFTContext::buildQueue() const {
-  LegacyPriorityQueue Pqueue{UpwardRank.begin(), UpwardRank.end()};
-  std::sort(Pqueue.begin(), Pqueue.end(),
-            [](const auto &L, const auto &R) { return L.second > R.second; });
+  LegacyPriorityQueue Pqueue;
+
+  for (auto *Task : ReverseTopologicalOrder(TaskMap))
+    Pqueue.emplace_front(Task, UpwardRank.at(Task));
+
+  std::stable_sort(
+      Pqueue.begin(), Pqueue.end(),
+      [](const auto &L, const auto &R) {
+        return L.second > R.second;
+      });
 
   return Pqueue;
 }
