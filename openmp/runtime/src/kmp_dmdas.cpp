@@ -1140,6 +1140,74 @@ void __kmpc_dmdas_add_next_task_perf_feature(int kind, double value) {
   g_pending_perf_features[gtid].add(static_cast<PerfFeatureKind>(kind), value);
 }
 
+
+// Frozen performance model for the augmented legacy scheduler.
+// Reuse the DMDAS model format and prediction implementation.
+static PerformanceModel g_legacy_perf_model;
+
+static bool g_legacy_perf_model_loaded = false;
+
+static std::unordered_map<int32_t, PerfFeatures>
+    g_legacy_perf_features;
+
+bool __kmp_legacy_perf_enabled() {
+  const char *value = getenv("OMPCLUSTER_HEFT_USE_PERF_MODEL");
+  return value && strcmp(value, "1") == 0;
+}
+
+void __kmp_legacy_perf_capture(int32_t task_id, int gtid) {
+  std::lock_guard<std::mutex> lock(dmdas_mutex);
+
+  auto it = g_pending_perf_features.find(gtid);
+
+  if (it == g_pending_perf_features.end())
+    return;
+
+  if (__kmp_legacy_perf_enabled())
+    g_legacy_perf_features[task_id] = std::move(it->second);
+
+  g_pending_perf_features.erase(it);
+}
+
+void __kmp_legacy_perf_release(int32_t task_id) {
+  std::lock_guard<std::mutex> lock(dmdas_mutex);
+  g_legacy_perf_features.erase(task_id);
+}
+
+bool __kmp_legacy_perf_predict(int32_t task_id,
+                               void *outlined_fn_id,
+                               int device_id,
+                               double &prediction) {
+  std::lock_guard<std::mutex> lock(dmdas_mutex);
+
+  if (!__kmp_legacy_perf_enabled())
+    return false;
+
+  if (!g_legacy_perf_model_loaded) {
+    std::string dir = get_perf_model_dir();
+
+    if (dir.empty() ||
+        g_legacy_perf_model.load(dir.c_str()) <= 0) {
+      fprintf(stderr,
+              "HEFT PERF MODEL: cannot load calibrated model\n");
+      std::abort();
+    }
+
+    g_legacy_perf_model_loaded = true;
+  }
+
+  auto it = g_legacy_perf_features.find(task_id);
+
+  if (it == g_legacy_perf_features.end())
+    return false;
+
+  return g_legacy_perf_model.predict(
+      get_stable_model_id(outlined_fn_id),
+      device_id,
+      it->second,
+      prediction);
+}
+
 bool __kmp_dmdas_owns_task(kmp_task_t *task) {
 
   std::lock_guard<std::mutex> lock(dmdas_mutex);

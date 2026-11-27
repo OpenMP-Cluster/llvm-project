@@ -46,4 +46,17 @@ void __kmpc_dmdas_add_current_task_perf_feature(int kind, double value);
 
 extern "C" void __kmpc_dmdas_add_next_task_perf_feature(int kind, double value);
 
+
+// Shared calibrated performance model for legacy HEFT.
+bool __kmp_legacy_perf_enabled();
+
+void __kmp_legacy_perf_capture(int32_t task_id, int gtid);
+
+void __kmp_legacy_perf_release(int32_t task_id);
+
+bool __kmp_legacy_perf_predict(int32_t task_id,
+                               void *outlined_fn_id,
+                               int device_id,
+                               double &prediction);
+
 #endif
