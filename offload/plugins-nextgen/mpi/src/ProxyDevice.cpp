@@ -13,6 +13,7 @@
 #include "EventSystem.h"
 #include "RemotePluginManager.h"
 #include "Shared/APITypes.h"
+#include "Shared/DeviceLibCalls.h"
 #include "mpi.h"
 #include "omptarget.h"
 #include "llvm/ADT/DenseMap.h"
@@ -662,6 +663,83 @@ struct ProxyDevice {
     co_return (co_await RequestManager);
   }
 
+  EventTy deviceLibCall(MPIRequestManagerTy RequestManager) {
+    uint32_t LibId = 0, CallId = 0;
+    uint64_t PayloadSize = 0, ResultSize = 0;
+    int32_t Status = 1;
+
+    RequestManager.receive(&LibId, sizeof(uint32_t), MPI_BYTE);
+    RequestManager.receive(&CallId, sizeof(uint32_t), MPI_BYTE);
+    RequestManager.receive(&PayloadSize, sizeof(uint64_t), MPI_BYTE);
+    RequestManager.receive(&ResultSize, sizeof(uint64_t), MPI_BYTE);
+
+    if (auto Error = co_await RequestManager; Error)
+      co_return Error;
+
+    // The payload must always be received to keep the origin protocol in
+    // sync, even if the call cannot be executed later on.
+    void *PayloadBuf = nullptr;
+    EventDataHandleTy PayloadHandle;
+    if (PayloadSize) {
+      PayloadBuf = memAllocHost(PayloadSize);
+      if (PayloadBuf) {
+        PayloadHandle = EventDataHandleTy(PayloadBuf, &memFreeHost);
+      } else {
+        // Fall back to a heap buffer so that the payload bytes are drained.
+        llvm::SmallVector<char> FallbackPayload(PayloadSize, 0);
+        PayloadBuf = FallbackPayload.begin();
+        Status = 0;
+      }
+    }
+
+    if (PayloadSize)
+      RequestManager.receive(PayloadBuf, PayloadSize, MPI_BYTE);
+
+    if (auto Error = co_await RequestManager; Error)
+      co_return Error;
+
+    int32_t PluginId, DeviceId;
+    std::tie(PluginId, DeviceId) =
+        EventSystem.mapDeviceId(RequestManager.DeviceId);
+
+    // Buffer for the call result, if any.
+    void *ResultBuf = nullptr;
+    EventDataHandleTy ResultHandle;
+    llvm::SmallVector<char> FallbackResult;
+    if (ResultSize) {
+      ResultBuf = memAllocHost(ResultSize);
+      if (ResultBuf) {
+        ResultHandle = EventDataHandleTy(ResultBuf, &memFreeHost);
+      } else {
+        Status = 0;
+        FallbackResult.assign(ResultSize, 0);
+        ResultBuf = FallbackResult.begin();
+      }
+    }
+
+    if (Status) {
+      // Executes the call on the local plugin. Since no async info is
+      // provided, the local device synchronizes before returning.
+      int32_t Rc = PluginManager.Plugins[PluginId]->device_lib_call(
+          DeviceId, static_cast<DeviceLibIdTy>(LibId), CallId, PayloadBuf,
+          PayloadSize, ResultBuf, ResultSize, /*AsyncInfoPtr=*/nullptr);
+      // The origin uses the boolean convention of the other events:
+      // 1 = success, 0 = failure.
+      Status = (Rc == OFFLOAD_SUCCESS) ? 1 : 0;
+    }
+
+    // The result bytes are always sent when expected so that the origin
+    // protocol stays in sync, zero-filled if the call failed.
+    if (Status == 0 && ResultBuf)
+      std::memset(ResultBuf, 0, ResultSize);
+
+    RequestManager.send(&Status, sizeof(int32_t), MPI_BYTE);
+    if (ResultSize)
+      RequestManager.send(ResultBuf, ResultSize, MPI_BYTE);
+
+    co_return (co_await RequestManager);
+  }
+
   EventTy loadBinary(MPIRequestManagerTy RequestManager) {
     // Receive the target table sizes.
     size_t ImageSize = 0;
@@ -1217,6 +1295,9 @@ struct ProxyDevice {
         break;
       case LAUNCH_KERNEL:
         NewEvent = launchKernel(std::move(RequestManager));
+        break;
+      case DEVICE_LIB_CALL:
+        NewEvent = deviceLibCall(std::move(RequestManager));
         break;
       case SYNCHRONIZE:
         NewEvent = synchronize(std::move(RequestManager));

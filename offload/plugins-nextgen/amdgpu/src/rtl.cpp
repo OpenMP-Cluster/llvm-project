@@ -30,6 +30,7 @@
 #include "Shared/Utils.h"
 #include "Utils/ELF.h"
 
+#include "DeviceFFT.h"
 #include "GlobalHandler.h"
 #include "OpenMP/OMPT/Callback.h"
 #include "PluginInterface.h"
@@ -2329,6 +2330,24 @@ struct AMDGPUDeviceTy : public GenericDeviceTy, AMDGenericDeviceTy {
     return Plugin::success();
   }
 
+  /// Execute a device library call on this device.
+  Error deviceLibCallImpl(DeviceLibIdTy LibId, uint32_t CallId, void *Payload,
+                          uint64_t PayloadSize, void *Result,
+                          uint64_t ResultSize,
+                          AsyncInfoWrapperTy &AsyncInfoWrapper) override {
+    if (LibId != DeviceLibIdTy::FFT)
+      return Plugin::error(error::ErrorCode::UNSUPPORTED,
+                           "unsupported device library %u", unsigned(LibId));
+
+    // The AMDGPU plugin manages HSA queues directly, which cannot be shared
+    // with the HIP runtime used by hipFFT. Executions therefore run on the
+    // HIP default stream and are awaited device-wide before returning, which
+    // keeps the synchronous semantics of the device library calls.
+    return FFTSupport.call(static_cast<DeviceFFTCallTy>(CallId), Payload,
+                           PayloadSize, Result, ResultSize,
+                           /*Stream=*/nullptr);
+  }
+
   /// Load the binary image into the device and allocate an image object.
   Expected<DeviceImageTy *> loadBinaryImpl(const __tgt_device_image *TgtImage,
                                            int32_t ImageId) override {
@@ -2991,6 +3010,12 @@ struct AMDGPUDeviceTy : public GenericDeviceTy, AMDGenericDeviceTy {
 private:
   using AMDGPUEventRef = AMDGPUResourceRef<AMDGPUEventTy>;
   using AMDGPUEventManagerTy = GenericDeviceResourceManagerTy<AMDGPUEventRef>;
+
+  /// Support for device FFT calls through a hipFFT-compatible library.
+  DeviceFFTSupportTy FFTSupport{
+      {"libhipfft.so.0", "libhipfft.so"},
+      "hipfft",
+      {"libamdhip64.so.1", "libamdhip64.so"}};
 
   /// Common method to invoke a single threaded constructor or destructor
   /// kernel by name.

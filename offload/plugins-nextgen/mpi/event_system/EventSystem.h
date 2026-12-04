@@ -93,6 +93,9 @@ enum class EventTypeTy : unsigned int {
   // Target region execution.
   LAUNCH_KERNEL, // Executes a target region at the remote process.
 
+  // Vendor device library execution (e.g. FFT libraries).
+  DEVICE_LIB_CALL, // Executes a device library call at the remote process.
+
   // Local event used to wait on other events.
   SYNC,
 
@@ -365,6 +368,10 @@ EventTy launchKernel(MPIRequestManagerTy RequestManager, void *TgtEntryPtr,
                      EventDataHandleTy TgtArgs, EventDataHandleTy TgtOffsets,
                      EventDataHandleTy KernelArgsHandle,
                      __tgt_async_info *AsyncInfoPtr);
+EventTy deviceLibCall(MPIRequestManagerTy RequestManager, uint32_t LibId,
+                      uint32_t CallId, EventDataHandleTy Payload,
+                      uint64_t PayloadSize, EventDataHandleTy Result,
+                      uint64_t ResultSize);
 EventTy initAsyncInfo(MPIRequestManagerTy RequestManager,
                       __tgt_async_info **AsyncInfoPtr);
 EventTy initDeviceInfo(MPIRequestManagerTy RequestManager,

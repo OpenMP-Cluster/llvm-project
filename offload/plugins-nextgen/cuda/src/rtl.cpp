@@ -21,6 +21,7 @@
 #include "Shared/Debug.h"
 #include "Shared/Environment.h"
 
+#include "DeviceFFT.h"
 #include "GlobalHandler.h"
 #include "OpenMP/OMPT/Callback.h"
 #include "PluginInterface.h"
@@ -895,6 +896,30 @@ struct CUDADeviceTy : public GenericDeviceTy {
     return false;
   }
 
+  /// Execute a device library call on this device.
+  Error deviceLibCallImpl(DeviceLibIdTy LibId, uint32_t CallId, void *Payload,
+                          uint64_t PayloadSize, void *Result,
+                          uint64_t ResultSize,
+                          AsyncInfoWrapperTy &AsyncInfoWrapper) override {
+    if (LibId != DeviceLibIdTy::FFT)
+      return Plugin::error(error::ErrorCode::UNSUPPORTED,
+                           "unsupported device library %u", unsigned(LibId));
+
+    if (auto Err = setContext())
+      return Err;
+
+    // FFT executions are enqueued on the stream of the async info so that
+    // they are ordered with respect to the other device operations.
+    CUstream Stream = nullptr;
+    if (CallId == uint32_t(DeviceFFTCallTy::EXEC_C2C))
+      if (auto Err = getStream(AsyncInfoWrapper, Stream))
+        return Err;
+
+    return FFTSupport.call(static_cast<DeviceFFTCallTy>(CallId), Payload,
+                           PayloadSize, Result, ResultSize,
+                           reinterpret_cast<void *>(Stream));
+  }
+
   /// Submit data to the device (host to device transfer).
   Error dataSubmitImpl(void *TgtPtr, const void *HstPtr, int64_t Size,
                        AsyncInfoWrapperTy &AsyncInfoWrapper) override {
@@ -1336,6 +1361,10 @@ private:
 
   /// Event manager for CUDA events.
   CUDAEventManagerTy CUDAEventManager;
+
+  /// Support for device FFT calls through a cuFFT-compatible library.
+  DeviceFFTSupportTy FFTSupport{
+      {"libcufft.so.11", "libcufft.so.10", "libcufft.so"}, "cufft"};
 
   /// The device's context. This context should be set before performing
   /// operations on the device.
