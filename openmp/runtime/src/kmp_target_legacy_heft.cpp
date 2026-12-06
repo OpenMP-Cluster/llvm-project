@@ -662,7 +662,41 @@ void LegacyHEFTScheduler::scheduleGraph() {
       }
     }
 
-    // Schedule this task to the same rank as the successor chosen before
+    // Terminal target-data tasks have no consumer from which
+    // to infer their placement. When all compute predecessors
+    // agree on a device, retrieve data from that device.
+    if (isLegacyExitTask(Task)) {
+      int32_t ProducerRank = -1;
+      bool Unambiguous = true;
+
+      for (const auto &Pred : Predecessors(Task)) {
+        const auto It = schedule_map.find(Pred.task_id);
+
+        if (It == schedule_map.end() ||
+            !Pred.is_target_task ||
+            isLegacyTargetDataTask(Pred) ||
+            It->second.rank <= 0) {
+          Unambiguous = false;
+          break;
+        }
+
+        const int32_t PredRank = It->second.rank;
+
+        if (ProducerRank < 0)
+          ProducerRank = PredRank;
+        else if (ProducerRank != PredRank) {
+          Unambiguous = false;
+          break;
+        }
+      }
+
+      if (Unambiguous && ProducerRank > 0) {
+        Rank = ProducerRank;
+        DP("[HEFT] Terminal data task %d follows producer rank %d\\n",
+           Task->task_id, Rank);
+      }
+    }
+
     Ctx.forceScheduleTask(Task, LegacyDeviceId(Rank));
   }
 
