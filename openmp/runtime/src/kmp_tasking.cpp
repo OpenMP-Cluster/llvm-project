@@ -492,7 +492,7 @@ static kmp_int32 __kmp_push_task(kmp_int32 gtid, kmp_task_t *task) {
                !KMP_HIDDEN_HELPER_THREAD(gtid))) {
     kmp_int32 shadow_gtid = KMP_GTID_TO_SHADOW_GTID(gtid);
 
-    __kmpc_give_task(task, __kmp_tid_from_gtid(shadow_gtid));
+    __kmpc_give_task(task, shadow_gtid - 1);
     // Signal the hidden helper threads.
     __kmp_hidden_helper_worker_thread_signal();
     return TASK_SUCCESSFULLY_PUSHED;
@@ -1715,9 +1715,13 @@ kmp_task_t *__kmp_task_alloc(ident_t *loc_ref, kmp_int32 gtid,
   // If it is hidden helper task, we need to set the team and task team
   // correspondingly.
   if (flags->hidden_helper) {
-    kmp_info_t *shadow_thread = __kmp_threads[KMP_GTID_TO_SHADOW_GTID(gtid)];
-    taskdata->td_team = shadow_thread->th.th_team;
-    taskdata->td_task_team = shadow_thread->th.th_task_team;
+    taskdata->td_team =
+        __kmp_hidden_helper_permanent_team;
+    taskdata->td_task_team =
+        __kmp_hidden_helper_permanent_task_team;
+
+    KMP_ASSERT(taskdata->td_team);
+    KMP_ASSERT(taskdata->td_task_team);
   }
 
   // GEH - TODO: fix this to copy parent task's value of tasking_ser flag
@@ -4619,6 +4623,33 @@ static bool __kmp_give_task(kmp_info_t *thread, kmp_int32 tid, kmp_task_t *task,
 
   // If task_team is NULL something went really bad...
   KMP_DEBUG_ASSERT(task_team != NULL);
+
+  if (!task_team ||
+      !task_team->tt.tt_threads_data ||
+      tid < 0 ||
+      tid >= task_team->tt.tt_nproc ||
+      tid >= task_team->tt.tt_max_threads) {
+
+    fprintf(stderr,
+        "[P373 INVALID TASK TEAM] task=%p id=%d "
+        "caller_gtid=%d tid=%d hidden=%d "
+        "team=%p task_team=%p threads=%p "
+        "nproc=%d max_threads=%d active=%d\n",
+        (void *)task,
+        taskdata->td_task_id,
+        __kmp_get_gtid(),
+        tid,
+        (int)taskdata->td_flags.hidden_helper,
+        (void *)taskdata->td_team,
+        (void *)task_team,
+        task_team ? (void *)task_team->tt.tt_threads_data : nullptr,
+        task_team ? task_team->tt.tt_nproc : -1,
+        task_team ? task_team->tt.tt_max_threads : -1,
+        task_team ? (int)task_team->tt.tt_active : -1);
+
+    fflush(stderr);
+    abort();
+  }
 
   bool result = false;
   kmp_thread_data_t *thread_data = &task_team->tt.tt_threads_data[tid];

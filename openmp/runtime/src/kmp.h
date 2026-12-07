@@ -4893,6 +4893,9 @@ extern volatile int __kmp_hidden_helper_team_done;
 extern kmp_int32 __kmp_enable_hidden_helper;
 // Main thread of hidden helper team
 extern kmp_info_t *__kmp_hidden_helper_main_thread;
+extern kmp_team_t *__kmp_hidden_helper_permanent_team;
+extern kmp_task_team_t *__kmp_hidden_helper_permanent_task_team;
+
 // Descriptors for the hidden helper threads
 extern kmp_info_t **__kmp_hidden_helper_threads;
 // Number of hidden helper threads

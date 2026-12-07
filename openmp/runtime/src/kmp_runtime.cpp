@@ -9249,6 +9249,9 @@ void __kmp_add_threads_to_team(kmp_team_t *team, int new_nthreads) {
 // Globals and functions for hidden helper task
 kmp_info_t **__kmp_hidden_helper_threads;
 kmp_info_t *__kmp_hidden_helper_main_thread;
+kmp_team_t *__kmp_hidden_helper_permanent_team = nullptr;
+kmp_task_team_t *__kmp_hidden_helper_permanent_task_team = nullptr;
+
 std::atomic<kmp_int32> __kmp_unexecuted_hidden_helper_tasks;
 #if KMP_OS_LINUX
 kmp_int32 __kmp_hidden_helper_threads_num = 8;
@@ -9273,6 +9276,24 @@ void __kmp_hidden_helper_wrapper_fn(int *gtid, int *, ...) {
 
   // If main thread, then wait for signal
   if (__kmpc_master(nullptr, *gtid)) {
+    kmp_info_t *helper = __kmp_threads[*gtid];
+
+    __kmp_hidden_helper_permanent_team =
+        helper->th.th_team;
+    __kmp_hidden_helper_permanent_task_team =
+        helper->th.th_task_team;
+
+    KMP_ASSERT(__kmp_hidden_helper_permanent_team);
+    KMP_ASSERT(__kmp_hidden_helper_permanent_task_team);
+    KMP_ASSERT(
+        __kmp_hidden_helper_permanent_task_team->tt.tt_threads_data);
+
+    fprintf(stderr,
+        "[P397 HH TEAM] team=%p task_team=%p nproc=%d\n",
+        (void *)__kmp_hidden_helper_permanent_team,
+        (void *)__kmp_hidden_helper_permanent_task_team,
+        __kmp_hidden_helper_permanent_task_team->tt.tt_nproc);
+
     // First, unset the initial state and release the initial thread
     TCW_4(__kmp_init_hidden_helper_threads, FALSE);
     __kmp_hidden_helper_initz_release();
