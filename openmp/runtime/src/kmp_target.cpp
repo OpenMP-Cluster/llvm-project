@@ -541,6 +541,12 @@ void __kmpc_target_task_map_free(kmp_target_task_map_t *task_map) {
       task.successors = node->next;
       thread_free(nullptr, node);
     }
+
+    while (task.predecessors != nullptr) {
+      kmp_target_task_list_node_t *node = task.predecessors;
+      task.predecessors = node->next;
+      thread_free(nullptr, node);
+    }
   }
 
   thread_free(nullptr, task_map->roots);

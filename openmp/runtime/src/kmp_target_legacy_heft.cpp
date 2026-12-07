@@ -1,3 +1,4 @@
+#include <cstring>
 //===---------------------- kmp_target_heft.cpp - HEFT scheduler
 //---------------------===//
 //
@@ -722,9 +723,25 @@ void LegacyHEFTScheduler::scheduleGraph() {
 
 /// Reset context and recompute upward ranks for the new graph
 void LegacyHEFTScheduler::acquireNewGraphPost() {
+  dataTaskSuccessorRanks.clear();
   Ctx.clear();
   Ctx.setTaskMap(task_map);
   Ctx.computeUpwardRanks();
+
+  if (std::getenv("OMPCLUSTER_HEFT_MEMORY_TRACE")) {
+    FILE *fp = fopen("/proc/self/status", "r");
+    if (fp) {
+      char line[256];
+      fprintf(stderr, "[HEFT MEMORY] tasks=%d\\n",
+              task_map->num_tasks);
+      while (fgets(line, sizeof(line), fp)) {
+        if (strncmp(line, "VmRSS:", 6) == 0 ||
+            strncmp(line, "VmHWM:", 6) == 0)
+          fprintf(stderr, "[HEFT MEMORY] %s", line);
+      }
+      fclose(fp);
+    }
+  }
 }
 
 void LegacyHEFTScheduler::dumpTaskGraph() {
