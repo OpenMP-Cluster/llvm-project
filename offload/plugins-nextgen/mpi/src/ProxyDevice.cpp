@@ -1,3 +1,5 @@
+#include <unordered_set>
+#include <string>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -110,15 +112,24 @@ struct ProxyDevice {
 
   EventTy waitAsyncOpEnd(int32_t PluginId, int32_t DeviceId,
                          void *AsyncInfoPtr) {
-    auto *TgtAsyncInfo =
-        MapAsyncInfo(AsyncInfoPtr, PluginId, DeviceId)->AsyncInfoPtr.get();
+    auto *AsyncHandle =
+        MapAsyncInfo(AsyncInfoPtr, PluginId, DeviceId);
+    auto *TgtAsyncInfo = AsyncHandle->AsyncInfoPtr.get();
     auto *RPCServer =
         PluginManager.Plugins[PluginId]->getDevice(DeviceId).getRPCServer();
 
-    while (TgtAsyncInfo->Queue != nullptr) {
-      if (PluginManager.Plugins[PluginId]->query_async(
-              DeviceId, TgtAsyncInfo) == OFFLOAD_FAIL)
-        co_return createError("Failure to wait AsyncOp\n");
+    while (true) {
+      {
+        std::lock_guard<std::mutex> Lock(
+            AsyncHandle->AsyncInfoMutex);
+
+        if (TgtAsyncInfo->Queue == nullptr)
+          break;
+
+        if (PluginManager.Plugins[PluginId]->query_async(
+                DeviceId, TgtAsyncInfo) == OFFLOAD_FAIL)
+          co_return createError("Failure to wait AsyncOp\n");
+      }
 
       if (RPCServer)
         RPCServer->Thread->notify();
@@ -657,6 +668,13 @@ struct ProxyDevice {
           TgtAsyncInfo);
     }
 
+    // P237: diagnostic synchronization.
+    if (auto Error =
+            co_await waitAsyncOpEnd(
+                PluginId, DeviceId, HostAsyncInfoPtr);
+        Error)
+      co_return Error;
+
     // Event completion notification.
     RequestManager.send(nullptr, 0, MPI_BYTE);
 
@@ -680,13 +698,14 @@ struct ProxyDevice {
     // sync, even if the call cannot be executed later on.
     void *PayloadBuf = nullptr;
     EventDataHandleTy PayloadHandle;
+    llvm::SmallVector<char> FallbackPayload;
     if (PayloadSize) {
       PayloadBuf = memAllocHost(PayloadSize);
       if (PayloadBuf) {
         PayloadHandle = EventDataHandleTy(PayloadBuf, &memFreeHost);
       } else {
         // Fall back to a heap buffer so that the payload bytes are drained.
-        llvm::SmallVector<char> FallbackPayload(PayloadSize, 0);
+        FallbackPayload.assign(PayloadSize, 0);
         PayloadBuf = FallbackPayload.begin();
         Status = 0;
       }
@@ -855,7 +874,18 @@ struct ProxyDevice {
     std::tie(PluginId, DeviceId) =
         EventSystem.mapDeviceId(RequestManager.DeviceId);
 
-    PluginManager.Plugins[PluginId]->get_function(Binary, Name.data(),
+    // The plugin may retain the kernel name pointer.
+    // Keep its storage alive for the lifetime of the proxy.
+    const char *StableName = nullptr;
+    {
+      static std::mutex KernelNamesMutex;
+      static std::unordered_set<std::string> KernelNames;
+
+      std::lock_guard<std::mutex> Lock(KernelNamesMutex);
+      StableName = KernelNames.emplace(Name.data()).first->c_str();
+    }
+
+    PluginManager.Plugins[PluginId]->get_function(Binary, StableName,
                                                   &KernelPtr);
 
     RequestManager.send(&KernelPtr, sizeof(void *), MPI_BYTE);
@@ -1233,6 +1263,8 @@ struct ProxyDevice {
       MPIRequestManagerTy RequestManager(
           EventSystem.getNewEventComm(EventInfo[1]), EventInfo[1],
           EventStatus.MPI_SOURCE, EventInfo[2]);
+
+      RequestManager.EventType = EventInfo[0];
 
       // Creates a new receive event of 'event_type' type.
       using enum EventTypeTy;
