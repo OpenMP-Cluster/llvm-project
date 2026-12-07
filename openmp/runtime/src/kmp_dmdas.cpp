@@ -1800,7 +1800,32 @@ bool RuntimeDataManager::has_valid_copy(RuntimeData &data, RuntimeNode *node) {
   return false;
 }
 
-void RuntimeDataManager::write(RuntimeData &data, RuntimeNode *node) {
+
+static bool runtime_mapping_exists(
+    void *addr, size_t size, RuntimeNode *node) {
+
+  using query_fn_t = int (*)(void *, int64_t, int64_t);
+
+  query_fn_t query = nullptr;
+
+  *(void **)(&query) =
+      KMP_DLSYM("__tgt_target_mapping_exists");
+
+  if (!query) {
+    fprintf(stderr,
+            "DMDAS: mapping query API unavailable\n");
+    std::abort();
+  }
+
+  return node && addr && size &&
+         query(addr, static_cast<int64_t>(size),
+               static_cast<int64_t>(node->id)) != 0;
+}
+
+
+void RuntimeDataManager::write(
+    RuntimeData &data, RuntimeNode *node) {
+
   RuntimeCopy *existing = nullptr;
 
   for (auto &copy : data.copies) {
@@ -1810,14 +1835,22 @@ void RuntimeDataManager::write(RuntimeData &data, RuntimeNode *node) {
     copy.state = RuntimeCopy::INVALID;
   }
 
+  if (!runtime_mapping_exists(data.addr, data.size, node)) {
+    if (getenv("OMPCLUSTER_DMDAS_PLACEMENT_DEBUG"))
+      fprintf(stderr,
+              "[DMDAS-RESIDENCY] no live mapping "
+              "addr=%p bytes=%zu device=%d\n",
+              data.addr, data.size, (int)node->id);
+
+    return;
+  }
+
   if (existing) {
     existing->state = RuntimeCopy::VALID;
   } else {
     RuntimeCopy copy;
-
     copy.node = node;
     copy.state = RuntimeCopy::VALID;
-
     data.copies.push_back(copy);
   }
 }

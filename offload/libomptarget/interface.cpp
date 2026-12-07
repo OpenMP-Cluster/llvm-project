@@ -583,6 +583,33 @@ EXTERN void __tgt_target_nowait_query(void **AsyncHandle) {
   *AsyncHandle = nullptr;
 }
 
+
+EXTERN int __tgt_target_mapping_exists(
+    void *HstPtr, int64_t Size, int64_t DeviceId) {
+
+  if (!PM || !HstPtr || Size <= 0)
+    return 0;
+
+  auto DeviceOrErr = PM->getDevice(DeviceId);
+
+  if (!DeviceOrErr) {
+    consumeError(DeviceOrErr.takeError());
+    return 0;
+  }
+
+  auto TPR = DeviceOrErr->getMappingInfo().getTgtPtrBegin(
+      HstPtr, Size,
+      /*UpdateRefCount=*/false,
+      /*UseHoldRefCount=*/false,
+      /*MustContain=*/true,
+      /*ForceDelete=*/false,
+      /*FromDataEnd=*/false);
+
+  return TPR.TargetPointer &&
+         TPR.isPresent() &&
+         !TPR.isHostPointer();
+}
+
 EXTERN void __tgt_target_memtask(void *HstPtr, int64_t Size, int64_t DstDevice,
                                  int64_t SrcDevice) {
   assert(PM && "Runtime not initialized");
@@ -609,9 +636,21 @@ EXTERN void __tgt_target_memtask(void *HstPtr, int64_t Size, int64_t DstDevice,
             /*HstPtrName=*/nullptr,
             /*HasFlagTo=*/false, /*HasFlagAlways=*/false, /*IsImplicit=*/false,
             /*UpdateRef=*/false, /*HasCloseModifier=*/false,
-            /*HasPresentModifier=*/false, /*HasHoldModifier=*/false,
+            /*HasPresentModifier=*/true, /*HasHoldModifier=*/false,
             /*AsyncInfo=*/SrcAsyncInfo,
             /*OwnedTPR=*/nullptr, /*ReleaseHDTTMap=*/false);
+
+    if (!SrcTPR.TargetPointer ||
+        !SrcTPR.isPresent() ||
+        SrcTPR.isHostPointer()) {
+      fprintf(stderr,
+              "[MEMTASK-ERROR] missing source mapping "
+              "addr=%p size=%lld src=%lld dst=%lld\\n",
+              HstPtr, (long long)Size,
+              (long long)SrcDevice,
+              (long long)DstDevice);
+      abort();
+    }
 
     SrcPtr = SrcTPR.TargetPointer;
   }
@@ -631,14 +670,37 @@ EXTERN void __tgt_target_memtask(void *HstPtr, int64_t Size, int64_t DstDevice,
             /*AsyncInfo=*/DstAsyncInfo,
             /*OwnedTPR=*/nullptr, /*ReleaseHDTTMap=*/false);
 
+    if (!DstTPR.TargetPointer ||
+        DstTPR.isHostPointer()) {
+      fprintf(stderr,
+              "[MEMTASK-ERROR] invalid destination mapping\\n");
+      abort();
+    }
+
     DstPtr = DstTPR.TargetPointer;
   }
 
-  omp_target_memcpy(DstPtr, SrcPtr, Size, 0, 0, static_cast<int32_t>(DstDevice),
-                    static_cast<int32_t>(SrcDevice));
+  int SrcStatus = SrcAsyncInfo.synchronize();
+  int DstStatus = DstAsyncInfo.synchronize();
 
-  SrcAsyncInfo.synchronize();
-  DstAsyncInfo.synchronize();
+  if (SrcStatus != OFFLOAD_SUCCESS ||
+      DstStatus != OFFLOAD_SUCCESS) {
+    fprintf(stderr,
+            "[MEMTASK-ERROR] mapping synchronization failed\\n");
+    abort();
+  }
+
+  int CopyStatus = omp_target_memcpy(
+      DstPtr, SrcPtr, Size, 0, 0,
+      static_cast<int32_t>(DstDevice),
+      static_cast<int32_t>(SrcDevice));
+
+  if (CopyStatus != 0) {
+    fprintf(stderr,
+            "[MEMTASK-ERROR] copy failed status=%d\\n",
+            CopyStatus);
+    abort();
+  }
 }
 
 EXTERN int __tgt_target_get_device_type(int64_t DeviceId) {
