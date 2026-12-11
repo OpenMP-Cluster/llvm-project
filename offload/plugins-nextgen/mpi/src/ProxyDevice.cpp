@@ -7,6 +7,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <condition_variable>
+#include <deque>
+#include <future>
+#include <thread>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -64,6 +68,64 @@ struct AsyncInfoHandle {
   }
 };
 
+/// Persistent FIFO executor for synchronous device-library calls.
+/// MPI communication remains exclusively in the event handlers.
+class DeviceLibraryWorker {
+  using TaskTy = std::packaged_task<int32_t()>;
+
+  std::mutex Mutex;
+  std::condition_variable Ready;
+  std::deque<TaskTy> Tasks;
+  bool Stopping = false;
+  std::thread Worker;
+
+  void run() {
+    while (true) {
+      TaskTy Task;
+      {
+        std::unique_lock<std::mutex> Lock(Mutex);
+        Ready.wait(Lock, [&] {
+          return Stopping || !Tasks.empty();
+        });
+
+        if (Stopping && Tasks.empty())
+          return;
+
+        Task = std::move(Tasks.front());
+        Tasks.pop_front();
+      }
+
+      Task();
+    }
+  }
+
+public:
+  DeviceLibraryWorker()
+      : Worker([this] { run(); }) {}
+
+  ~DeviceLibraryWorker() {
+    {
+      std::lock_guard<std::mutex> Lock(Mutex);
+      Stopping = true;
+    }
+    Ready.notify_one();
+    Worker.join();
+  }
+
+  std::future<int32_t> submit(std::function<int32_t()> Fn) {
+    TaskTy Task(std::move(Fn));
+    auto Result = Task.get_future();
+
+    {
+      std::lock_guard<std::mutex> Lock(Mutex);
+      Tasks.emplace_back(std::move(Task));
+    }
+
+    Ready.notify_one();
+    return Result;
+  }
+};
+
 /// Event Implementations on Device side.
 struct ProxyDevice {
   ProxyDevice()
@@ -80,6 +142,8 @@ struct ProxyDevice {
   }
 
   ~ProxyDevice() {
+    // Join library workers before releasing the plugins.
+    LibraryWorkers.clear();
     EventSystem.deinitialize();
     PluginManager.deinit();
   }
@@ -681,6 +745,17 @@ struct ProxyDevice {
     co_return (co_await RequestManager);
   }
 
+  DeviceLibraryWorker &getLibraryWorker(int32_t PluginId,
+                                        int32_t DeviceId) {
+    std::lock_guard<std::mutex> Lock(LibraryWorkersMutex);
+    auto &Worker = LibraryWorkers[{PluginId, DeviceId}];
+
+    if (!Worker)
+      Worker = std::make_unique<DeviceLibraryWorker>();
+
+    return *Worker;
+  }
+
   EventTy deviceLibCall(MPIRequestManagerTy RequestManager) {
     uint32_t LibId = 0, CallId = 0;
     uint64_t PayloadSize = 0, ResultSize = 0;
@@ -737,11 +812,36 @@ struct ProxyDevice {
     }
 
     if (Status) {
-      // Executes the call on the local plugin. Since no async info is
-      // provided, the local device synchronizes before returning.
-      int32_t Rc = PluginManager.Plugins[PluginId]->device_lib_call(
-          DeviceId, static_cast<DeviceLibIdTy>(LibId), CallId, PayloadBuf,
-          PayloadSize, ResultBuf, ResultSize, /*AsyncInfoPtr=*/nullptr);
+      // Keep the synchronous device-library contract, but execute it
+      // outside the MPI data-event handler.
+      auto *Plugin = PluginManager.Plugins[PluginId].get();
+
+      auto Completion = getLibraryWorker(PluginId, DeviceId).submit(
+          [Plugin, DeviceId, LibId, CallId, PayloadBuf, PayloadSize,
+           ResultBuf, ResultSize]() {
+            return Plugin->device_lib_call(
+                DeviceId, static_cast<DeviceLibIdTy>(LibId), CallId,
+                PayloadBuf, PayloadSize, ResultBuf, ResultSize,
+                /*AsyncInfoPtr=*/nullptr);
+          });
+
+      // If the coroutine is destroyed while suspended, wait for the
+      // worker before releasing its payload and result buffers.
+      struct CompletionGuard {
+        std::future<int32_t> &Future;
+
+        ~CompletionGuard() {
+          if (Future.valid())
+            Future.wait();
+        }
+      } Guard{Completion};
+
+      // Yield to the event handler while the device worker is executing.
+      while (Completion.wait_for(std::chrono::seconds(0)) !=
+             std::future_status::ready)
+        co_await std::suspend_always{};
+
+      int32_t Rc = Completion.get();
       // The origin uses the boolean convention of the other events:
       // 1 = success, 0 = failure.
       Status = (Rc == OFFLOAD_SUCCESS) ? 1 : 0;
@@ -1379,6 +1479,10 @@ private:
   using AsyncInfoKeyTy = std::tuple<void *, int32_t, int32_t>;
   std::map<AsyncInfoKeyTy, AsyncInfoHandle *> AsyncInfoTable;
   RemotePluginManager PluginManager;
+
+  std::mutex LibraryWorkersMutex;
+  std::map<std::pair<int32_t, int32_t>,
+           std::unique_ptr<DeviceLibraryWorker>> LibraryWorkers;
   EventSystemTy EventSystem;
   /// Number of execute event handlers to spawn.
   IntEnvar NumExecEventHandlers;

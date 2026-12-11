@@ -82,6 +82,16 @@ DeviceFFTSupportTy::DeviceFFTSupportTy(ArrayRef<StringRef> LibraryNames,
       DeviceSyncLibraryNames(DeviceSyncLibraryNames) {}
 
 DeviceFFTSupportTy::~DeviceFFTSupportTy() {
+  // HIP plans must be destroyed with their owning device selected.
+  // AMDGPUDeviceTy::deinitImpl performs that context-aware cleanup.
+  if (!DeviceSyncLibraryNames.empty()) {
+    std::lock_guard<std::mutex> Lock(Mutex);
+    if (!Plans.empty())
+      REPORT("FFT teardown: %zu plans remain after device cleanup\n",
+             static_cast<size_t>(Plans.size()));
+    return;
+  }
+
   // Destroy any plan that was not destroyed by the application. Failures are
   // silently ignored since this is a best-effort cleanup during teardown.
   if (Symbols.Destroy) {
@@ -90,6 +100,24 @@ DeviceFFTSupportTy::~DeviceFFTSupportTy() {
       Symbols.Destroy(Plan.second.NativeHandle);
     Plans.clear();
   }
+}
+
+bool DeviceFFTSupportTy::hasPlans() {
+  std::lock_guard<std::mutex> Lock(Mutex);
+  return !Plans.empty();
+}
+
+Error DeviceFFTSupportTy::clearPlans() {
+  std::lock_guard<std::mutex> Lock(Mutex);
+  while (!Plans.empty()) {
+    auto It = Plans.begin();
+    int Status = Symbols.Destroy(It->second.NativeHandle);
+    if (Status != 0)
+      return Plugin::error(error::ErrorCode::BACKEND_FAILURE,
+                           "FFT plan cleanup failed: %d", Status);
+    Plans.erase(It);
+  }
+  return Plugin::success();
 }
 
 Error DeviceFFTSupportTy::init() {
@@ -123,14 +151,16 @@ Error DeviceFFTSupportTy::init() {
   if (!DeviceSyncLibraryNames.empty()) {
     if (auto Err =
             loadLibrary(DeviceSyncLibraryNames, "device synchronization",
-                        DeviceSyncLibrary, Found)) {
-      // The synchronization library is optional; report the failure only as a
-      // debug message and continue without device-wide synchronization.
-      consumeError(std::move(Err));
-    } else {
-      DeviceSynchronize = reinterpret_cast<int (*)()>(
-          DeviceSyncLibrary.getAddressOfSymbol("hipDeviceSynchronize"));
-    }
+                        DeviceSyncLibrary, Found))
+      return Err;
+
+    DeviceSynchronize = reinterpret_cast<int (*)()>(
+        DeviceSyncLibrary.getAddressOfSymbol("hipDeviceSynchronize"));
+
+    if (!DeviceSynchronize)
+      return Plugin::error(
+          error::ErrorCode::UNSUPPORTED,
+          "required HIP device synchronization symbol is unavailable");
   }
 
   Initialized = true;

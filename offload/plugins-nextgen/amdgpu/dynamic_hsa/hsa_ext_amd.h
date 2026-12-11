@@ -64,6 +64,11 @@ typedef enum {
 
 typedef enum hsa_amd_agent_info_s {
   HSA_AMD_AGENT_INFO_CHIP_ID = 0xA000,
+  // PCI bus, device and function identifier (uint32_t).
+  HSA_AMD_AGENT_INFO_BDFID = 0xA006,
+  // PCI domain identifier (uint32_t).
+  HSA_AMD_AGENT_INFO_DOMAIN = 0xA00F,
+
   HSA_AMD_AGENT_INFO_CACHELINE_SIZE = 0xA001,
   HSA_AMD_AGENT_INFO_COMPUTE_UNIT_COUNT = 0xA002,
   HSA_AMD_AGENT_INFO_MAX_CLOCK_FREQUENCY = 0xA003,

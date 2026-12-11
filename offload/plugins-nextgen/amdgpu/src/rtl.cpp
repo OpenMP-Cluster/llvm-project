@@ -14,6 +14,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <deque>
 #include <functional>
 #include <mutex>
@@ -2154,6 +2155,13 @@ struct AMDGPUDeviceTy : public GenericDeviceTy, AMDGenericDeviceTy {
 
   /// Deinitialize the device and release its resources.
   Error deinitImpl() override {
+    // Release FFT plans before invalidating the owning HSA agent.
+    if (FFTSupport.hasPlans())
+      if (auto Err = withFFTContext([&]() {
+            return FFTSupport.clearPlans();
+          }))
+        return Err;
+
     // Deinitialize the stream and event pools.
     if (auto Err = AMDGPUStreamManager.deinit())
       return Err;
@@ -2343,9 +2351,11 @@ struct AMDGPUDeviceTy : public GenericDeviceTy, AMDGenericDeviceTy {
     // with the HIP runtime used by hipFFT. Executions therefore run on the
     // HIP default stream and are awaited device-wide before returning, which
     // keeps the synchronous semantics of the device library calls.
-    return FFTSupport.call(static_cast<DeviceFFTCallTy>(CallId), Payload,
-                           PayloadSize, Result, ResultSize,
-                           /*Stream=*/nullptr);
+    return withFFTContext([&]() {
+      return FFTSupport.call(
+          static_cast<DeviceFFTCallTy>(CallId), Payload,
+          PayloadSize, Result, ResultSize, /*Stream=*/nullptr);
+    });
   }
 
   /// Load the binary image into the device and allocate an image object.
@@ -3010,6 +3020,95 @@ struct AMDGPUDeviceTy : public GenericDeviceTy, AMDGenericDeviceTy {
 private:
   using AMDGPUEventRef = AMDGPUResourceRef<AMDGPUEventTy>;
   using AMDGPUEventManagerTy = GenericDeviceResourceManagerTy<AMDGPUEventRef>;
+
+  Error initFFTContext() {
+    std::lock_guard<std::mutex> Lock(FFTContextMutex);
+    if (FFTDevice >= 0)
+      return Plugin::success();
+
+    // HSA and HIP device ordinals need not match. Resolve the physical
+    // PCI identity and select the corresponding HIP device on this thread.
+    uint32_t Domain = 0, BDF = 0;
+
+    if (auto Err = Plugin::check(
+            hsa_agent_get_info(
+                Agent,
+                static_cast<hsa_agent_info_t>(HSA_AMD_AGENT_INFO_DOMAIN),
+                &Domain),
+            "failed to query HSA PCI domain: %s"))
+      return Err;
+
+    if (auto Err = Plugin::check(
+            hsa_agent_get_info(
+                Agent,
+                static_cast<hsa_agent_info_t>(HSA_AMD_AGENT_INFO_BDFID),
+                &BDF),
+            "failed to query HSA PCI BDF: %s"))
+      return Err;
+
+    char PCI[32];
+    std::snprintf(PCI, sizeof(PCI), "%04x:%02x:%02x.%x",
+                  Domain, (BDF >> 8) & 0xff,
+                  (BDF >> 3) & 0x1f, BDF & 0x7);
+
+    std::string LoadError;
+    auto HIP = llvm::sys::DynamicLibrary::getPermanentLibrary(
+        "libamdhip64.so.1", &LoadError);
+
+    if (!HIP.isValid())
+      HIP = llvm::sys::DynamicLibrary::getPermanentLibrary(
+          "libamdhip64.so", &LoadError);
+
+    if (!HIP.isValid())
+      return Plugin::error(error::ErrorCode::UNSUPPORTED,
+                           "cannot load HIP runtime for FFT");
+
+    auto GetByPCI = reinterpret_cast<int (*)(int *, const char *)>(
+        HIP.getAddressOfSymbol("hipDeviceGetByPCIBusId"));
+    HIPGetDevice = reinterpret_cast<int (*)(int *)>(
+        HIP.getAddressOfSymbol("hipGetDevice"));
+    HIPSetDevice = reinterpret_cast<int (*)(int)>(
+        HIP.getAddressOfSymbol("hipSetDevice"));
+
+    if (!GetByPCI || !HIPGetDevice || !HIPSetDevice)
+      return Plugin::error(error::ErrorCode::UNSUPPORTED,
+                           "required HIP device selection symbols missing");
+
+    int Device = -1;
+    if (GetByPCI(&Device, PCI) != 0 || Device < 0)
+      return Plugin::error(error::ErrorCode::BACKEND_FAILURE,
+                           "cannot resolve HIP device for PCI %s", PCI);
+
+    FFTDevice = Device;
+    return Plugin::success();
+  }
+
+  template <typename CallbackTy>
+  Error withFFTContext(CallbackTy Callback) {
+    if (auto Err = initFFTContext())
+      return Err;
+
+    int PreviousDevice = -1;
+    if (HIPGetDevice(&PreviousDevice) != 0 ||
+        HIPSetDevice(FFTDevice) != 0)
+      return Plugin::error(error::ErrorCode::BACKEND_FAILURE,
+                           "cannot select HIP FFT device");
+
+    auto Err = Callback();
+
+    if (HIPSetDevice(PreviousDevice) != 0)
+      return llvm::joinErrors(
+          std::move(Err),
+          Plugin::error(error::ErrorCode::BACKEND_FAILURE,
+                        "cannot restore previous HIP device"));
+
+    return Err;
+  }
+
+  std::mutex FFTContextMutex;
+  int FFTDevice = -1;
+  int (*HIPGetDevice)(int *) = nullptr;
+  int (*HIPSetDevice)(int) = nullptr;
 
   /// Support for device FFT calls through a hipFFT-compatible library.
   DeviceFFTSupportTy FFTSupport{

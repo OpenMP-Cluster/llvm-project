@@ -82,6 +82,11 @@ public:
 
   ~DeviceFFTSupportTy();
 
+  /// Destroy remaining plans while the owning device context is current.
+  Error clearPlans();
+  bool hasPlans();
+
+
   /// Execute the FFT call described by \p CallId and its payload. \p Stream,
   /// when not null, is the opaque stream the execution should be enqueued on
   /// (only honored if the vendor library exposes a stream setter). The result

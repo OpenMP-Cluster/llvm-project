@@ -26,6 +26,11 @@
 #include "GlobalHandler.h"
 #include "OpenMP/OMPT/Callback.h"
 #include "PluginInterface.h"
+#include "ompx_device_fft.h"
+#include <mutex>
+#include <limits>
+#include <vector>
+#include <cinttypes>
 #include "omptarget.h"
 
 #include "llvm/ADT/SmallVector.h"
@@ -187,7 +192,257 @@ private:
 };
 
 /// Class implementing the device functionalities for GenELF64.
+
+/// CPU implementation of the OMPX complex FFT interface.
+/// FFTW is loaded lazily, without a mandatory link-time dependency.
+class HostFFTSupportTy {
+  using PlanFn = void *(*)(int, const int *, int, void *,
+                          const int *, int, int, void *,
+                          const int *, int, int, int, unsigned);
+  using ExecFn = void (*)(void *, void *, void *);
+  using DestroyFn = void (*)(void *);
+
+  struct Backend {
+    DynamicLibrary Library;
+    PlanFn Plan = nullptr;
+    ExecFn Exec = nullptr;
+    DestroyFn Destroy = nullptr;
+  };
+
+  struct Entry {
+    void *Forward;
+    void *Inverse;
+    Backend *Lib;
+  };
+
+  Backend Float, Double;
+  std::mutex Mutex;
+  std::unordered_map<uint64_t, Entry> Plans;
+  uint64_t NextHandle = 1;
+
+  static std::mutex &plannerMutex() {
+    static std::mutex M;
+    return M;
+  }
+
+  Error load(Backend &B, bool IsDouble) {
+    if (B.Plan && B.Exec && B.Destroy)
+      return Plugin::success();
+
+    const char *Name =
+        IsDouble ? "libfftw3.so.3" : "libfftw3f.so.3";
+    std::string Prefix = IsDouble ? "fftw_" : "fftwf_";
+    std::string Message;
+
+    B.Library = DynamicLibrary::getPermanentLibrary(Name, &Message);
+    if (!B.Library.isValid())
+      return Plugin::error(ErrorCode::UNSUPPORTED,
+                           "cannot load %s: %s",
+                           Name, Message.c_str());
+
+    auto Resolve = [&](const char *Suffix) {
+      return B.Library.getAddressOfSymbol(
+          (Prefix + Suffix).c_str());
+    };
+
+    B.Plan = reinterpret_cast<PlanFn>(Resolve("plan_many_dft"));
+    B.Exec = reinterpret_cast<ExecFn>(Resolve("execute_dft"));
+    B.Destroy = reinterpret_cast<DestroyFn>(Resolve("destroy_plan"));
+
+    if (!B.Plan || !B.Exec || !B.Destroy)
+      return Plugin::error(ErrorCode::UNSUPPORTED,
+                           "missing FFTW symbols");
+
+    return Plugin::success();
+  }
+
+public:
+  ~HostFFTSupportTy() { clear(); }
+
+  void clear() {
+    std::lock_guard<std::mutex> Lock(Mutex);
+    std::lock_guard<std::mutex> PlannerLock(plannerMutex());
+
+    for (auto &P : Plans) {
+      P.second.Lib->Destroy(P.second.Forward);
+      P.second.Lib->Destroy(P.second.Inverse);
+    }
+    Plans.clear();
+  }
+
+  Error call(DeviceFFTCallTy CallId, const void *Payload,
+             uint64_t PayloadSize, void *Result,
+             uint64_t ResultSize) {
+    std::lock_guard<std::mutex> Lock(Mutex);
+
+    switch (CallId) {
+    case DeviceFFTCallTy::PLAN_MANY: {
+      if (!Payload ||
+          PayloadSize < sizeof(DeviceFFTPlanManyHeaderTy) ||
+          !Result || ResultSize != sizeof(uint64_t))
+        return Plugin::error(ErrorCode::INVALID_ARGUMENT,
+                             "invalid FFTW plan payload");
+
+      const auto &H =
+          *static_cast<const DeviceFFTPlanManyHeaderTy *>(Payload);
+
+      if (H.Rank < 1 || H.Rank > 3 || H.Batch <= 0 ||
+          H.HasInEmbed > 1 || H.HasOutEmbed > 1 ||
+          PayloadSize != deviceFFTPlanManyPayloadSize(
+              H.Rank, H.HasInEmbed, H.HasOutEmbed))
+        return Plugin::error(ErrorCode::INVALID_ARGUMENT,
+                             "invalid FFTW plan dimensions");
+
+      bool IsDouble = H.Type == OMPX_DEVICE_FFT_Z2Z;
+      if (!IsDouble && H.Type != OMPX_DEVICE_FFT_C2C)
+        return Plugin::error(ErrorCode::UNSUPPORTED,
+                             "FFTW requires complex transforms");
+
+      const int *N = reinterpret_cast<const int *>(
+          static_cast<const char *>(Payload) + sizeof(H));
+
+      const int *Cursor = N + H.Rank;
+      const int *InEmbed = H.HasInEmbed ? Cursor : nullptr;
+      if (H.HasInEmbed)
+        Cursor += H.Rank;
+      const int *OutEmbed = H.HasOutEmbed ? Cursor : nullptr;
+
+      size_t Points = 1;
+      for (int I = 0; I < H.Rank; ++I) {
+        if (N[I] <= 0 ||
+            Points > size_t(std::numeric_limits<int>::max()) / N[I])
+          return Plugin::error(ErrorCode::INVALID_ARGUMENT,
+                               "invalid FFTW transform size");
+
+        if ((InEmbed && InEmbed[I] != N[I]) ||
+            (OutEmbed && OutEmbed[I] != N[I]))
+          return Plugin::error(ErrorCode::UNSUPPORTED,
+                               "non-contiguous FFTW embedding");
+
+        Points *= N[I];
+      }
+
+      if (H.IStride != 1 || H.OStride != 1 ||
+          H.IDist != int(Points) || H.ODist != int(Points))
+        return Plugin::error(ErrorCode::UNSUPPORTED,
+                             "non-contiguous FFTW layout");
+
+      Backend &B = IsDouble ? Double : Float;
+      if (auto Err = load(B, IsDouble))
+        return Err;
+
+      size_t ElementSize =
+          IsDouble ? 2 * sizeof(double) : 2 * sizeof(float);
+
+      if (Points > std::numeric_limits<size_t>::max() /
+                       size_t(H.Batch) / ElementSize)
+        return Plugin::error(ErrorCode::INVALID_ARGUMENT,
+                             "FFTW allocation overflow");
+
+      size_t Bytes = Points * size_t(H.Batch) * ElementSize;
+      void *Scratch = std::malloc(Bytes);
+
+      if (!Scratch)
+        return Plugin::error(ErrorCode::OUT_OF_RESOURCES,
+                             "FFTW scratch allocation failed");
+
+      // FFTW_ESTIMATE | FFTW_UNALIGNED:
+      // planning must not overwrite data, and execution must accept
+      // the alignment of ordinary target allocations.
+      constexpr unsigned Flags = (1U << 6) | (1U << 1);
+
+      std::lock_guard<std::mutex> PlannerLock(plannerMutex());
+
+      auto MakePlan = [&](int Direction) {
+        return B.Plan(H.Rank, N, H.Batch,
+                      Scratch, N, 1, int(Points),
+                      Scratch, N, 1, int(Points),
+                      Direction, Flags);
+      };
+
+      void *Forward = MakePlan(-1);
+      void *Inverse = MakePlan(+1);
+
+      std::free(Scratch);
+
+      if (!Forward || !Inverse) {
+        if (Forward)
+          B.Destroy(Forward);
+        if (Inverse)
+          B.Destroy(Inverse);
+        return Plugin::error(ErrorCode::BACKEND_FAILURE,
+                             "FFTW plan creation failed");
+      }
+
+      uint64_t Handle = NextHandle++;
+      Plans.emplace(Handle, Entry{Forward, Inverse, &B});
+      *static_cast<uint64_t *>(Result) = Handle;
+      return Plugin::success();
+    }
+
+    case DeviceFFTCallTy::EXEC_C2C: {
+      if (!Payload ||
+          PayloadSize != sizeof(DeviceFFTExecC2CPayloadTy) ||
+          ResultSize != 0)
+        return Plugin::error(ErrorCode::INVALID_ARGUMENT,
+                             "invalid FFTW execution payload");
+
+      const auto &P =
+          *static_cast<const DeviceFFTExecC2CPayloadTy *>(Payload);
+
+      auto It = Plans.find(P.Plan);
+      if (It == Plans.end() || !P.In || !P.Out)
+        return Plugin::error(ErrorCode::INVALID_ARGUMENT,
+                             "invalid FFTW execution arguments");
+
+      if (P.In != P.Out)
+        return Plugin::error(ErrorCode::UNSUPPORTED,
+                             "FFTW requires in-place execution");
+
+      void *Plan = nullptr;
+      if (P.Direction == OMPX_DEVICE_FFT_FORWARD)
+        Plan = It->second.Forward;
+      else if (P.Direction == OMPX_DEVICE_FFT_INVERSE)
+        Plan = It->second.Inverse;
+      else
+        return Plugin::error(ErrorCode::INVALID_ARGUMENT,
+                             "invalid FFTW direction");
+
+      It->second.Lib->Exec(Plan, P.In, P.Out);
+      return Plugin::success();
+    }
+
+    case DeviceFFTCallTy::DESTROY: {
+      if (!Payload ||
+          PayloadSize != sizeof(DeviceFFTDestroyPayloadTy) ||
+          ResultSize != 0)
+        return Plugin::error(ErrorCode::INVALID_ARGUMENT,
+                             "invalid FFTW destroy payload");
+
+      const auto &P =
+          *static_cast<const DeviceFFTDestroyPayloadTy *>(Payload);
+
+      auto It = Plans.find(P.Plan);
+      if (It == Plans.end())
+        return Plugin::error(ErrorCode::INVALID_ARGUMENT,
+                             "invalid FFTW plan handle");
+
+      std::lock_guard<std::mutex> PlannerLock(plannerMutex());
+      It->second.Lib->Destroy(It->second.Forward);
+      It->second.Lib->Destroy(It->second.Inverse);
+      Plans.erase(It);
+      return Plugin::success();
+    }
+    }
+
+    return Plugin::error(ErrorCode::UNSUPPORTED,
+                         "unsupported FFTW operation");
+  }
+};
+
 struct GenELF64DeviceTy : public GenericDeviceTy {
+  HostFFTSupportTy FFTSupport;
+
   /// Create the device with a specific id.
   GenELF64DeviceTy(GenericPluginTy &Plugin, int32_t DeviceId,
                    int32_t NumDevices)
@@ -199,7 +454,10 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
   Error initImpl(GenericPluginTy &Plugin) override { return Plugin::success(); }
 
   /// Deinitialize the device, which is a no-op
-  Error deinitImpl() override { return Plugin::success(); }
+  Error deinitImpl() override {
+    FFTSupport.clear();
+    return Plugin::success();
+  }
 
   /// See GenericDeviceTy::getComputeUnitKind().
   std::string getComputeUnitKind() const override { return "generic-64bit"; }
@@ -222,6 +480,19 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
 
   /// Set the current context to this device, which is a no-op.
   Error setContext() override { return Plugin::success(); }
+
+  Error deviceLibCallImpl(
+      DeviceLibIdTy LibId, uint32_t CallId, void *Payload,
+      uint64_t PayloadSize, void *Result, uint64_t ResultSize,
+      AsyncInfoWrapperTy &AsyncInfoWrapper) override {
+    if (LibId != DeviceLibIdTy::FFT)
+      return Plugin::error(ErrorCode::UNSUPPORTED,
+                           "unsupported host device library");
+
+    return FFTSupport.call(static_cast<DeviceFFTCallTy>(CallId),
+                           Payload, PayloadSize, Result, ResultSize);
+  }
+
 
   /// Load the binary image into the device and allocate an image object.
   Expected<DeviceImageTy *> loadBinaryImpl(const __tgt_device_image *TgtImage,
