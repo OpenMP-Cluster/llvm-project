@@ -253,8 +253,14 @@ struct ProxyDevice {
     std::tie(PluginId, SrcDeviceId) =
         EventSystem.mapDeviceId(RequestManager.DeviceId);
 
-    QueryResult = PluginManager.Plugins[PluginId]->isDataExchangable(
-        SrcDeviceId, DstDeviceId);
+    auto [DstPluginId, DstLocalDeviceId] =
+        EventSystem.mapDeviceId(DstDeviceId);
+
+    QueryResult =
+        PluginId >= 0 && DstPluginId == PluginId &&
+        SrcDeviceId >= 0 && DstLocalDeviceId >= 0 &&
+        PluginManager.Plugins[PluginId]->isDataExchangable(
+            SrcDeviceId, DstLocalDeviceId);
 
     RequestManager.send(&QueryResult, sizeof(bool), MPI_BYTE);
     co_return (co_await RequestManager);
@@ -400,16 +406,19 @@ struct ProxyDevice {
 
     {
       std::lock_guard<std::mutex> Lock(TgtAsyncInfo->AsyncInfoMutex);
-      PluginManager.Plugins[PluginId]->data_retrieve_async(
-          DeviceId, DataHandler.HstPtr, TgtPtr, Size,
-          TgtAsyncInfo->AsyncInfoPtr.get());
+      DeviceOpStatus =
+          PluginManager.Plugins[PluginId]->data_retrieve_async(
+              DeviceId, DataHandler.HstPtr, TgtPtr, Size,
+              TgtAsyncInfo->AsyncInfoPtr.get()) == OFFLOAD_SUCCESS;
     }
 
     if (auto Error =
             co_await waitAsyncOpEnd(PluginId, DeviceId, HstAsyncInfoPtr);
-        Error)
+        Error) {
       REPORT("Retrieve event failed with msg: %s\n",
              toString(std::move(Error)).data());
+      DeviceOpStatus = false;
+    }
 
     RequestManager.send(&DeviceOpStatus, sizeof(bool), MPI_BYTE);
 
@@ -449,16 +458,35 @@ struct ProxyDevice {
     std::tie(PluginId, SrcDeviceId) =
         EventSystem.mapDeviceId(RequestManager.DeviceId);
 
-    auto *TgtAsyncInfo = MapAsyncInfo(HstAsyncInfoPtr, PluginId, SrcDeviceId);
+    auto [DstPluginId, DstLocalDeviceId] =
+        EventSystem.mapDeviceId(DstDeviceId);
 
-    {
-      std::lock_guard<std::mutex> Lock(TgtAsyncInfo->AsyncInfoMutex);
-      PluginManager.Plugins[PluginId]->data_exchange_async(
-          SrcDeviceId, SrcPtr, DstDeviceId, DstPtr, Size,
-          TgtAsyncInfo->AsyncInfoPtr.get());
+    bool DeviceOpStatus =
+        PluginId >= 0 && DstPluginId == PluginId &&
+        SrcDeviceId >= 0 && DstLocalDeviceId >= 0;
+
+    if (DeviceOpStatus) {
+      auto *TgtAsyncInfo =
+          MapAsyncInfo(HstAsyncInfoPtr, PluginId, SrcDeviceId);
+
+      {
+        std::lock_guard<std::mutex> Lock(TgtAsyncInfo->AsyncInfoMutex);
+        DeviceOpStatus =
+            PluginManager.Plugins[PluginId]->data_exchange_async(
+                SrcDeviceId, SrcPtr, DstLocalDeviceId, DstPtr, Size,
+                TgtAsyncInfo->AsyncInfoPtr.get()) == OFFLOAD_SUCCESS;
+      }
+
+      if (auto Err =
+              co_await waitAsyncOpEnd(PluginId, SrcDeviceId, HstAsyncInfoPtr);
+          Err) {
+        REPORT("Local exchange failed: %s\n",
+               toString(std::move(Err)).data());
+        DeviceOpStatus = false;
+      }
     }
 
-    RequestManager.send(nullptr, 0, MPI_BYTE);
+    RequestManager.send(&DeviceOpStatus, sizeof(bool), MPI_BYTE);
 
     co_return (co_await RequestManager);
   }

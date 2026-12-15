@@ -386,8 +386,16 @@ EventTy localExchange(MPIRequestManagerTy RequestManager, void *SrcPtr,
   RequestManager.send(&DstPtr, sizeof(void *), MPI_BYTE);
   RequestManager.send(&Size, 1, MPI_INT64_T);
   RequestManager.send(&AsyncInfoPtr, sizeof(void *), MPI_BYTE);
-  RequestManager.receive(nullptr, 0, MPI_BYTE);
-  co_return (co_await RequestManager);
+  bool DeviceOpStatus = false;
+  RequestManager.receive(&DeviceOpStatus, sizeof(bool), MPI_BYTE);
+
+  if (auto Err = co_await RequestManager; Err)
+    co_return Err;
+
+  if (!DeviceOpStatus)
+    co_return createError("Local device exchange failed");
+
+  co_return llvm::Error::success();
 }
 
 EventTy exchange(MPIRequestManagerTy RequestManager, int SrcRank,
