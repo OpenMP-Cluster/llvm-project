@@ -102,7 +102,7 @@ public:
   void resetTasksState();
   void resetMemoryTasks();
   void resetTasksRank();
-  void scheduleGraphRR(kmp_int32 offset);
+  void scheduleGraphRR(kmp_int32 offset, bool heterogeneous = false);
   bool is_rescheduling();
   kmp_int32 inc_scheduling_iteration_counter();
   kmp_int32 get_scheduling_iteration_counter();

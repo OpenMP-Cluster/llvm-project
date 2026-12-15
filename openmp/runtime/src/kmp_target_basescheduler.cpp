@@ -47,6 +47,7 @@ BaseScheduler::BaseScheduler()
 
   // if policy = 0 (default), use selected scheduler for initial iterations;
   // if policy = 1, use RR with offset (equal to iteration's number)
+  // if policy = 2, use heterogeneous offset round-robin
   if (char *env_str = std::getenv("OMPCLUSTER_INITIAL_SCHEDULE_POLICY")) {
     initial_schedule_policy = std::stoi(env_str);
   } else {
@@ -173,10 +174,11 @@ void BaseScheduler::acquireAndScheduleGraph(kmp_tdg_info_t *tdg) {
   }
 
   // Schedule the graph.
-  if (initial_schedule_policy == 1 &&
+  if ((initial_schedule_policy == 1 || initial_schedule_policy == 2) &&
       scheduling_iteration_counter < initial_iteration) {
     KG_TRACE(10, ("acquireAndScheduleGraph: RR selected\n"));
-    scheduleGraphRR(scheduling_iteration_counter);
+    scheduleGraphRR(scheduling_iteration_counter,
+                    initial_schedule_policy == 2);
   } else {
     KG_TRACE(10, ("acquireAndScheduleGraph: Main Scheduler selected\n"));
     scheduleGraph();
@@ -550,7 +552,8 @@ void BaseScheduler::resetMemoryTasks() {
   KG_TRACE(10, ("resetMemoryTasks end\n"));
 }
 
-void BaseScheduler::scheduleGraphRR(kmp_int32 offset) {
+void BaseScheduler::scheduleGraphRR(kmp_int32 offset,
+                                    bool heterogeneous) {
   // Graph based round-robin algorithm.
   // With offset on the device
   KG_TRACE(10, ("ScheduleGraphRR(Start) \n"));
@@ -558,7 +561,42 @@ void BaseScheduler::scheduleGraphRR(kmp_int32 offset) {
 
   kmp_int32 NumDevices = __kmpc_get_num_devices();
 
-  for (auto &map_entry : (*get_schedule_map(tdg->tdg_id))) {
+  // Group devices by runtime-reported type, in device enumeration order.
+  std::vector<std::vector<kmp_int32>> DevicesByType;
+  std::unordered_map<kmp_int32, size_t> TypeIndex;
+
+  if (heterogeneous) {
+    for (kmp_int32 Device = 0; Device < NumDevices; ++Device) {
+      kmp_int32 Type = __kmpc_get_device_type(Device);
+      auto Entry = TypeIndex.try_emplace(Type, DevicesByType.size());
+      if (Entry.second)
+        DevicesByType.emplace_back();
+      DevicesByType[Entry.first->second].push_back(Device);
+    }
+  }
+
+  std::vector<size_t> TypeCounters(DevicesByType.size(), 0);
+  const bool UseHORR = heterogeneous && DevicesByType.size() > 1;
+
+  auto &Schedule = *get_schedule_map(tdg->tdg_id);
+  std::vector<ScheduleMap::value_type *> OrderedTasks;
+  OrderedTasks.reserve(Schedule.size());
+
+  for (auto &Entry : Schedule)
+    OrderedTasks.push_back(&Entry);
+
+  // HORR requires a stable task order across graph replays.
+  // Preserve the historical traversal order for ordinary ORR.
+  if (UseHORR) {
+    std::sort(OrderedTasks.begin(), OrderedTasks.end(),
+              [](const auto *A, const auto *B) {
+                return KMP_TASKPTR_TO_TDG_TASKID(A->second.task) <
+                       KMP_TASKPTR_TO_TDG_TASKID(B->second.task);
+              });
+  }
+
+  for (auto *Entry : OrderedTasks) {
+    auto &map_entry = *Entry;
     KG_TRACE(30, ("scheduleGraphRR: map_entry.first: %d\n", map_entry.first));
     TaskScheduleData &task_schedule = map_entry.second;
     auto &task = task_schedule.task;
@@ -571,7 +609,27 @@ void BaseScheduler::scheduleGraphRR(kmp_int32 offset) {
       task_schedule.state = TaskState::DEFERRED;
     } else {
       task_schedule.state = TaskState::SCHEDULED;
-      task_schedule.rank = ((task_counter++ + offset) % NumDevices) + 1;
+      if (UseHORR) {
+        const size_t Type =
+            (static_cast<size_t>(task_counter++) + offset) %
+            DevicesByType.size();
+        const auto &Devices = DevicesByType[Type];
+        const size_t Index =
+            (TypeCounters[Type]++ +
+             offset / DevicesByType.size()) % Devices.size();
+        task_schedule.rank = Devices[Index] + 1;
+        if (const char *Trace = std::getenv("OMPCLUSTER_HORR_TRACE")) {
+          if (Trace[0] == '1')
+            fprintf(stderr,
+                    "[HORR_PLACE] iter=%d tdg=%d task=%d device=%d type=%d\n",
+                    offset, tdg->tdg_id,
+                    KMP_TASKPTR_TO_TDG_TASKID(task),
+                    task_schedule.rank - 1,
+                    __kmpc_get_device_type(task_schedule.rank - 1));
+        }
+      } else {
+        task_schedule.rank = ((task_counter++ + offset) % NumDevices) + 1;
+      }
     }
   }
 
