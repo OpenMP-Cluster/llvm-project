@@ -448,9 +448,12 @@ void BaseScheduler::addMemoryTasks() {
             if (MemorySize <= 0)
               continue;
 
-            // Use the device selected during recording as the transfer source.
+            // During recording, a data task may already have created its
+            // mapping on a device different from its scheduled placement.
+            // During replay, use the current placement instead.
             kmp_int32 InRank = task_rank;
-            if (isTargetDataTask(task) && task->target_data &&
+            if (__kmp_tdg_is_recording(tdg->tdg_status) &&
+                isTargetDataTask(task) && task->target_data &&
                 task->target_data->recording_device_id >= 0) {
               InRank = static_cast<kmp_int32>(
                   task->target_data->recording_device_id);
