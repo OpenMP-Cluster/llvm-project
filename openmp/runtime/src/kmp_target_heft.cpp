@@ -297,10 +297,15 @@ void HEFTContext::computeAvgCompCosts() {
     double accumulated_time = 0.0;
     kmp_int32 profiled_device = 0;
     for (auto DeviceValue : ComputationCost[Taskptr]) {
+      if (!std::isfinite(DeviceValue.second) ||
+          DeviceValue.second <= 0.0)
+        continue;
       accumulated_time += DeviceValue.second;
       profiled_device++;
     }
-    AverageComputationCost[Taskptr] = accumulated_time / profiled_device;
+    AverageComputationCost[Taskptr] =
+        profiled_device > 0 ? accumulated_time / profiled_device
+                            : DefaultCompCost;
   }
 }
 
@@ -309,7 +314,9 @@ void HEFTContext::homogeneousInterpolation() {
   for (auto Taskptr : TopologicalOrder(tdg)) {
     double average_value = AverageComputationCost[Taskptr];
     for (kmp_int32 device = 0; device < __kmpc_get_num_devices(); device++) {
-      if (!ComputationCost[Taskptr].count(device))
+      if (!ComputationCost[Taskptr].count(device) ||
+          !std::isfinite(ComputationCost[Taskptr][device]) ||
+          ComputationCost[Taskptr][device] <= 0.0)
         ComputationCost[Taskptr][device] = average_value;
     }
   }
@@ -335,10 +342,14 @@ void HEFTContext::linearInterpolation() {
             !ComputationCost[Taskptr].count(device_0) ||
             !ComputationCost[Taskptr].count(device_1))
           continue;
-        sum += std::log(ComputationCost[Taskptr][device_1] /
-                        ComputationCost[Taskptr][device_0]);
+        const double C0 = ComputationCost[Taskptr][device_0];
+        const double C1 = ComputationCost[Taskptr][device_1];
+        if (!std::isfinite(C0) || !std::isfinite(C1) ||
+            C0 <= 0.0 || C1 <= 0.0)
+          continue;
+        sum += std::log(C1) - std::log(C0);
         size++;
-        if (size > maxIteration)
+        if (size >= maxIteration)
           break;
       }
       if (size) {
@@ -364,7 +375,8 @@ void HEFTContext::linearInterpolation() {
     }
   }
 
-  double geomean_b0 = std::exp(sum_b0 / size_b0);
+  double geomean_b0 =
+      size_b0 > 0 ? std::exp(sum_b0 / size_b0) : 1.0;
 
   std::deque<kmp_int32> devices_to_visite;
   for (kmp_int32 i = 0; i < device_number; ++i) {
@@ -382,7 +394,7 @@ void HEFTContext::linearInterpolation() {
       double sum = 0.0;
       kmp_int32 size = 0;
       for (kmp_int32 device_2 = 1;
-           device_2 < device_number && size <= maxIteration; device_2++) {
+           device_2 < device_number && size < maxIteration; device_2++) {
         if (beta[0][device_2] != -1 && beta[device_2][device_1] != -1) {
           sum += std::log(beta[0][device_2] * beta[device_2][device_1]);
           size++;
@@ -430,10 +442,12 @@ void HEFTContext::linearInterpolation() {
         sum += std::log(beta[device_0][second_device] * beta[second_device][0] *
                         beta[0][device_1]);
         size++;
-        if (size > maxIteration)
+        if (size >= maxIteration)
           break;
       }
-      beta[device_0][device_1] = std::exp(sum / size);
+      beta[device_0][device_1] =
+          size > 0 ? std::exp(sum / size)
+                   : beta[device_0][0] * beta[0][device_1];
       beta[device_1][device_0] = 1 / beta[device_0][device_1];
     }
   }
@@ -445,21 +459,26 @@ void HEFTContext::linearInterpolation() {
       continue;
     // Copy known profiled costs for the task
     std::unordered_map<kmp_int32, double> profiled_comp_cost;
-    kmp_int32 size = ComputationCost[Taskptr].size();
     for (auto CC : ComputationCost[Taskptr]) {
-      profiled_comp_cost[CC.first] = CC.second;
-      KMP_DEBUG_ASSERT(CC.second > 0.0);
+      if (std::isfinite(CC.second) && CC.second > 0.0)
+        profiled_comp_cost[CC.first] = CC.second;
     }
+    const auto size = profiled_comp_cost.size();
     for (kmp_int32 device_0 = 0; device_0 < device_number; device_0++) {
       // We find a pair (task,device) that was not profiled
-      if (ComputationCost[Taskptr].count(device_0))
+      if (profiled_comp_cost.count(device_0))
         continue;
       // We take the average of all the path from the tasks that were profiled
       double sum = 0.0;
       for (auto [profiled_device, profiled_value] : profiled_comp_cost) {
-        sum += std::log(profiled_value * beta[profiled_device][device_0]);
+        sum += std::log(profiled_value) +
+               std::log(beta[profiled_device][device_0]);
       }
-      ComputationCost[Taskptr][device_0] = std::exp(sum / size);
+      const double estimate =
+          size > 0 ? std::exp(sum / size) : DefaultCompCost;
+      ComputationCost[Taskptr][device_0] =
+          std::isfinite(estimate) && estimate > 0.0
+              ? estimate : DefaultCompCost;
     }
   }
 }
@@ -502,10 +521,16 @@ void HEFTContext::restrictedLinearInterpolation(
             !restrictedComputationCost[Taskptr].count(actual_device_0) ||
             !restrictedComputationCost[Taskptr].count(actual_device_1))
           continue;
-        sum += std::log(restrictedComputationCost[Taskptr][actual_device_1] /
-                        restrictedComputationCost[Taskptr][actual_device_0]);
+        const double C0 =
+            restrictedComputationCost[Taskptr][actual_device_0];
+        const double C1 =
+            restrictedComputationCost[Taskptr][actual_device_1];
+        if (!std::isfinite(C0) || !std::isfinite(C1) ||
+            C0 <= 0.0 || C1 <= 0.0)
+          continue;
+        sum += std::log(C1) - std::log(C0);
         size++;
-        if (size > maxIteration)
+        if (size >= maxIteration)
           break;
       }
       if (size) {
@@ -531,7 +556,8 @@ void HEFTContext::restrictedLinearInterpolation(
     }
   }
 
-  double geomean_b0 = std::exp(sum_b0 / size_b0);
+  double geomean_b0 =
+      size_b0 > 0 ? std::exp(sum_b0 / size_b0) : 1.0;
 
   std::deque<kmp_int32> devices_to_visite;
   for (kmp_int32 i = 0; i < device_number; ++i) {
@@ -549,7 +575,7 @@ void HEFTContext::restrictedLinearInterpolation(
       double sum = 0.0;
       kmp_int32 size = 0;
       for (kmp_int32 device_2 = 1;
-           device_2 < device_number && size <= maxIteration; device_2++) {
+           device_2 < device_number && size < maxIteration; device_2++) {
         if (beta[0][device_2] != -1 && beta[device_2][device_1] != -1) {
           sum += std::log(beta[0][device_2] * beta[device_2][device_1]);
           size++;
@@ -597,10 +623,12 @@ void HEFTContext::restrictedLinearInterpolation(
         sum += std::log(beta[device_0][second_device] * beta[second_device][0] *
                         beta[0][device_1]);
         size++;
-        if (size > maxIteration)
+        if (size >= maxIteration)
           break;
       }
-      beta[device_0][device_1] = std::exp(sum / size);
+      beta[device_0][device_1] =
+          size > 0 ? std::exp(sum / size)
+                   : beta[device_0][0] * beta[0][device_1];
       beta[device_1][device_0] = 1 / beta[device_0][device_1];
     }
   }
@@ -615,7 +643,7 @@ void HEFTContext::restrictedLinearInterpolation(
     for (kmp_int32 device_0 = 0; device_0 < device_number; device_0++) {
       kmp_int32 actual_device_0 = device_list[device_0];
       auto it = restrictedComputationCost[Taskptr].find(actual_device_0);
-      if (it == restrictedComputationCost[Taskptr].end() || it->second < 0.0)
+      if (it == restrictedComputationCost[Taskptr].end() || !std::isfinite(it->second) || it->second <= 0.0)
         continue;
       profiled_comp_cost[device_0] = it->second;
       size++;
@@ -663,7 +691,7 @@ void HEFTContext::completeheterogeneousInterpolation() {
     task_type_log_sum[Taskptr].assign(deviceTypeNumber, 0);
     task_type_count[Taskptr].assign(deviceTypeNumber, 0);
     for (auto CC : ComputationCost[Taskptr]) {
-      if (CC.second < 0.0)
+      if (!std::isfinite(CC.second) || CC.second <= 0.0)
         continue;
       int type = deviceTypeMap.at(CC.first);
       task_type_log_sum[Taskptr][type] += std::log(CC.second);
@@ -702,7 +730,7 @@ void HEFTContext::completeheterogeneousInterpolation() {
     // (absent or negative), so the type is filled from the reference type.
     std::vector<int> presence(num_types, 0);
     for (auto CC : ComputationCost[Taskptr])
-      if (CC.second >= 0.0)
+      if (std::isfinite(CC.second) && CC.second > 0.0)
         presence[deviceTypeMap.at(CC.first)] = 1;
 
     int referenceType = -1;
@@ -729,7 +757,7 @@ void HEFTContext::completeheterogeneousInterpolation() {
         continue;
       for (kmp_int32 Device : Devices->second) {
         auto It = ComputationCost[Taskptr].find(Device);
-        if (It == ComputationCost[Taskptr].end() || It->second < 0.0)
+        if (It == ComputationCost[Taskptr].end() || !std::isfinite(It->second) || It->second <= 0.0)
           ComputationCost[Taskptr][Device] = estimate;
       }
     }
