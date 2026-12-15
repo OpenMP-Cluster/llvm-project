@@ -1054,6 +1054,15 @@ void __kmp_add_task_time(kmp_int32 gtid, kmp_taskdata_t *taskdata) {
           std::chrono::high_resolution_clock::now() -
           tdg->record_map[taskdata->td_tdg_task_id].start_time)
           .count();
+  if (const char *Trace = std::getenv("OMPCLUSTER_HORR_TRACE")) {
+    if (Trace[0] == '1')
+      fprintf(stderr,
+              "[HORR_SAMPLE] tdg=%d task=%d device=%d sample=%d time_us=%d\n",
+              tdg->tdg_id, taskdata->td_tdg_task_id, device_id,
+              tdg->record_map[taskdata->td_tdg_task_id]
+                  .task_time[device_id].iteration_number + 1,
+              recorded_time);
+  }
   if (!tdg->record_map[taskdata->td_tdg_task_id]
            .task_time[device_id]
            .iteration_number) {
@@ -1074,7 +1083,9 @@ void __kmp_add_task_time(kmp_int32 gtid, kmp_taskdata_t *taskdata) {
                                    .task_time[device_id]
                                    .iteration_number;
   tdg->record_map[taskdata->td_tdg_task_id].task_time[device_id].mean_time =
-      (recorded_time + iteration_number * mean_time) / (iteration_number + 1);
+      (static_cast<kmp_int64>(recorded_time) +
+       static_cast<kmp_int64>(iteration_number) * mean_time) /
+      (static_cast<kmp_int64>(iteration_number) + 1);
   tdg->record_map[taskdata->td_tdg_task_id]
       .task_time[device_id]
       .iteration_number++;
