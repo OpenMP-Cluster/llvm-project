@@ -6437,6 +6437,13 @@ static void __kmp_internal_end(void) {
     KA_TRACE(10, ("__kmp_internal_end: all workers reaped\n"));
     KMP_MB();
 
+#if OMPX_TASKGRAPH
+    // Workers can no longer access the scheduler or target-task context.
+    __kmpc_DeinitScheduler();
+    __kmp_deinit_target_task_context();
+#endif
+
+
 #if KMP_USE_MONITOR
     // See note above: One of the possible fixes for CQ138434 / CQ140126
     //
@@ -7123,6 +7130,11 @@ static void __kmp_do_serial_initialize(void) {
 
   /* Initialize internal memory allocator */
   __kmp_init_allocator();
+
+#if OMPX_TASKGRAPH
+  __kmp_init_target_task_context();
+#endif
+
 
   /* Register the library startup via an environment variable or via mapped
      shared memory file and check to see whether another copy of the library is

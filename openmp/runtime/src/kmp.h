@@ -4809,6 +4809,8 @@ struct LifetimeInc {
 // API used for the OmpCluster Static Scheduler
 enum class TaskState;
 static inline void WarnUnknownScheduler(const std::string &str);
+void __kmp_init_target_task_context();
+void __kmp_deinit_target_task_context();
 void __kmpc_InitScheduler();
 KMP_EXPORT void __kmpc_DeinitScheduler();
 

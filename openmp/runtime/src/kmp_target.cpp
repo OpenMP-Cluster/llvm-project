@@ -47,38 +47,18 @@ struct TargetTaskContext {
 };
 
 static TargetTaskContext *gcontext = nullptr;
-static std::atomic<int> gcontext_reference_count(0);
-
-__attribute__((constructor)) static void init_target_task_context() {
-  int old_count = gcontext_reference_count++;
-
-  if (old_count == 0) {
-    gcontext = new TargetTaskContext;
-    gcontext->graph_builder_gtid = -1;
-  } else {
-    while (gcontext == nullptr)
-      ;
-  }
-
-  KA_TRACE(20, ("init_target_task_context: new user registered, currently %d "
-                "users depend on target-task integration",
-                old_count + 1));
+void __kmp_init_target_task_context() {
+  assert(gcontext == nullptr);
+  gcontext = new TargetTaskContext;
+  gcontext->graph_builder_gtid = -1;
 }
 
-__attribute__((destructor)) static void deinit_target_task_context() {
-  int old_count = gcontext_reference_count--;
-  assert(old_count > 0);
-
-  if (old_count == 1 && gcontext != nullptr) {
-    delete gcontext;
-    gcontext = nullptr;
-  }
-
-  KA_TRACE(20, ("deinit_target_task_context: user unregistered, currently %d "
-                "users depend on target-task integration",
-                old_count - 1));
+void __kmp_deinit_target_task_context() {
+  delete gcontext;
+  gcontext = nullptr;
 }
 
+// =============================================================================
 // Helper functions
 // =============================================================================
 template <typename T> static T *thread_malloc(kmp_info_t *thread, size_t size) {
@@ -443,9 +423,6 @@ void __kmpc_remove_root_target_task(kmp_int32 task_id) {
 // =============================================================================
 
 kmp_target_task_map_t *__kmpc_target_task_map_create() {
-  // Init global target task context
-  init_target_task_context();
-
   // Guarantee that no task is being removed when someone creates a task map.
   // This also synchronizes the access to the 'user_hash_map'
   std::unique_lock<std::mutex> ctx_lk(gcontext->ctx_mutex);
@@ -554,8 +531,6 @@ void __kmpc_target_task_map_free(kmp_target_task_map_t *task_map) {
 
   thread_free(nullptr, task_map);
 
-  // Deinit global target task context
-  deinit_target_task_context();
 }
 
 kmp_target_task_t *__kmpc_target_task_map_get(kmp_target_task_map_t *task_map,
