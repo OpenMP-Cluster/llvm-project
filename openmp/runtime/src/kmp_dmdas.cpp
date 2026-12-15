@@ -2616,6 +2616,11 @@ bool __kmp_use_dmdas_runtime() {
 }
 
 static void save_and_freeze_perf_model_locked() {
+  // Strict evaluation must never overwrite a calibrated model,
+  // regardless of which scheduler loaded it.
+  if (perf_model_strict_enabled())
+    return;
+
   bool was_frozen =
       g_perf_model_frozen.exchange(true, std::memory_order_relaxed);
 
