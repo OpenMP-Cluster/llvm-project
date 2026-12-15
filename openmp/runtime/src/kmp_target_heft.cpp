@@ -736,48 +736,59 @@ void HEFTContext::completeheterogeneousInterpolation() {
   }
 }
 
-void HEFTContext::printCompCostMatrices() {
-  kmp_int32 device_number = __kmpc_get_num_devices();
+static int countCCM = 0;
 
-  KG_TRACE(10,
-           ("[Inter HEFT] ---- ComputationCost matrix (task x device) ----\n"));
-  for (auto Taskptr : TopologicalOrder(tdg)) {
+void HEFTContext::printCompCostMatrices() {
+  char *env_char = std::getenv("OMPCLUSTER_PRINTING_INTERPOLATION_MATRICES");
+  if (!env_char)
+    return;
+
+  std::ofstream printfile(std::string(env_char) + "_" +
+                          std::to_string(countCCM++));
+  if (!printfile.is_open())
+    return;
+
+  const kmp_int32 device_number = __kmpc_get_num_devices();
+
+  auto formatRow = [&](TaskPtr Taskptr, auto &costs) {
     std::string row = "[Inter HEFT] Task " +
                       std::to_string(KMP_TASKPTR_TO_TASKID(Taskptr)) + ": ";
-    for (kmp_int32 device = 0; device < device_number; device++) {
-      auto it = ComputationCost[Taskptr].find(device);
-      row += "d" + std::to_string(device) + "=";
-      row += (it != ComputationCost[Taskptr].end()) ? std::to_string(it->second)
-                                                    : std::string("-");
+    for (kmp_int32 d = 0; d < device_number; d++) {
+      auto it = costs.find(d);
+      row += "d" + std::to_string(d) + "=";
+      if (it != costs.end()) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%.3f",
+                      static_cast<double>(it->second));
+        row += buf;
+      } else {
+        row += "-";
+      }
       row += "  ";
     }
-    KG_TRACE(10, ("%s\n", row.c_str()));
-  }
+    return row;
+  };
 
-  if (!heterogeneousInterpolation || deviceTypeNumber <= 1)
+  printfile << "---- ComputationCost (task x device) ----\n";
+  for (auto Taskptr : TopologicalOrder(tdg)) {
+    auto cit = ComputationCost.find(Taskptr);
+    if (cit == ComputationCost.end())
+      continue;
+    printfile << formatRow(Taskptr, cit->second) << '\n';
+  }
+  if (!heterogeneousInterpolation)// || deviceTypeNumber <= 1)
     return;
 
   for (int type = 0; type < deviceTypeNumber; type++) {
-    KG_TRACE(10, ("[Inter HEFT] ---- device_restricted_CompCost[type=%d] "
-                  "(task x device) ----\n",
-                  type));
-    if (device_restricted_CompCost[type].empty()) {
-      KG_TRACE(10, ("[Inter HEFT]   (empty)\n"));
+    printfile << "---- device_restricted_CompCost[type=" << type
+              << "] (task x device) ----\n";
+    if (static_cast<size_t>(type) >= device_restricted_CompCost.size() ||
+        device_restricted_CompCost[type].empty()) {
+      printfile << "[Inter HEFT]   (empty)\n";
       continue;
     }
-    for (auto &TaskEntry : device_restricted_CompCost[type]) {
-      std::string row = "[Inter HEFT] Task " +
-                        std::to_string(KMP_TASKPTR_TO_TASKID(TaskEntry.first)) +
-                        ": ";
-      for (kmp_int32 device = 0; device < device_number; device++) {
-        auto it = TaskEntry.second.find(device);
-        row += "d" + std::to_string(device) + "=";
-        row += (it != TaskEntry.second.end()) ? std::to_string(it->second)
-                                              : std::string("-");
-        row += "  ";
-      }
-      KG_TRACE(10, ("%s\n", row.c_str()));
-    }
+    for (auto &TaskEntry : device_restricted_CompCost[type])
+      printfile << formatRow(TaskEntry.first, TaskEntry.second) << '\n';
   }
 }
 
