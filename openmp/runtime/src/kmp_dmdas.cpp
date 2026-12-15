@@ -1589,9 +1589,11 @@ void RuntimeExecutor::execute(RuntimeWorker *worker, DMDASTask *task) {
 
   task->submitted_to_openmp = true;
 
+  const bool hidden_helper = taskdata->td_flags.hidden_helper;
+
   kmp_int32 ret = __kmp_omp_task(task->gtid, task->omp_task, false);
 
-  if (taskdata->td_flags.hidden_helper) {
+  if (hidden_helper) {
 
     __kmp_hidden_helper_worker_thread_signal();
   }
