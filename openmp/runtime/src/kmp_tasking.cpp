@@ -1726,9 +1726,14 @@ kmp_task_t *__kmp_task_alloc(ident_t *loc_ref, kmp_int32 gtid,
   // If it is hidden helper task, we need to set the team and task team
   // correspondingly.
   if (flags->hidden_helper) {
-    kmp_info_t *shadow_thread = __kmp_threads[KMP_GTID_TO_SHADOW_GTID(gtid)];
-    taskdata->td_team = shadow_thread->th.th_team;
-    taskdata->td_task_team = shadow_thread->th.th_task_team;
+    // Use the persistent hidden-helper team rather than a worker's
+    // transient context, which may belong to a nested parallel region.
+    kmp_info_t *helper_main = __kmp_hidden_helper_main_thread;
+    KMP_ASSERT(helper_main != nullptr);
+    taskdata->td_team = helper_main->th.th_team;
+    taskdata->td_task_team =
+        taskdata->td_team->t.t_task_team[helper_main->th.th_task_state];
+    KMP_ASSERT(taskdata->td_task_team != nullptr);
   }
 
   // GEH - TODO: fix this to copy parent task's value of tasking_ser flag
