@@ -4097,6 +4097,9 @@ static int __kmp_free_hot_teams(kmp_root_t *root, kmp_info_t *thr, int level,
 // Resets a root thread and clear its root and hot teams.
 // Returns the number of __kmp_threads entries directly and indirectly freed.
 static int __kmp_reset_root(int gtid, kmp_root_t *root) {
+
+  __kmpc_free_schedule_maps();
+
   kmp_team_t *root_team = root->r.r_root_team;
   kmp_team_t *hot_team = root->r.r_hot_team;
   int n = hot_team->t.t_nproc;
@@ -6434,6 +6437,13 @@ static void __kmp_internal_end(void) {
     KA_TRACE(10, ("__kmp_internal_end: all workers reaped\n"));
     KMP_MB();
 
+#if OMPX_TASKGRAPH
+    // Workers can no longer access the scheduler or target-task context.
+    __kmpc_DeinitScheduler();
+    __kmp_deinit_target_task_context();
+#endif
+
+
 #if KMP_USE_MONITOR
     // See note above: One of the possible fixes for CQ138434 / CQ140126
     //
@@ -7120,6 +7130,11 @@ static void __kmp_do_serial_initialize(void) {
 
   /* Initialize internal memory allocator */
   __kmp_init_allocator();
+
+#if OMPX_TASKGRAPH
+  __kmp_init_target_task_context();
+#endif
+
 
   /* Register the library startup via an environment variable or via mapped
      shared memory file and check to see whether another copy of the library is
