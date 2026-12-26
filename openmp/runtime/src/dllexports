@@ -1291,4 +1291,6 @@ kmp_set_disp_num_buffers                    890
 __kmpc_set_thread_limit
 __kmpc_dispatch_deinit
 
+__kmpc_omp_target_task_set_operation
+
 # end of file #

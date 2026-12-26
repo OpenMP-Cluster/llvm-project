@@ -10,6 +10,9 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <cstdlib>
+#include <cerrno>
+#include <climits>
 #include <cassert>
 #include <cstddef>
 #include <cstdio>
@@ -142,6 +145,13 @@ struct GenELF64KernelTy : public GenericKernelTy {
     clock_gettime(CLOCK_MONOTONIC, &End);
 
     active = ActiveKernels.fetch_sub(1) - 1;
+
+    if (std::getenv("OMPC_HOST_TRACE_CONCURRENCY"))
+      fprintf(stderr,
+              "[OMPC_HOST_CONCURRENCY] device=%d active=%d peak=%d\n",
+              GenericDevice.getDeviceId(), active,
+              MaxActiveKernels.load());
+
 
     /*printf(
         "KERNEL CONCURRENCY end "
@@ -460,7 +470,21 @@ struct GenELF64PluginTy final : public GenericPluginTy {
       return std::move(Err);
 #endif
 
-    return NUM_DEVICES;
+    const char *Env = std::getenv("OMPC_HOST_NUM_DEVICES");
+    if (!Env)
+      return NUM_DEVICES;
+
+    char *End = nullptr;
+    errno = 0;
+    long Count = std::strtol(Env, &End, 10);
+
+    if (errno || End == Env || *End != '\0' ||
+        Count < 1 || Count > INT_MAX)
+      return Plugin::error(
+          ErrorCode::UNKNOWN,
+          "Invalid OMPC_HOST_NUM_DEVICES: %s", Env);
+
+    return static_cast<int32_t>(Count);
   }
 
   /// Deinitialize the plugin.

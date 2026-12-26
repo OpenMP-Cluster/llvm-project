@@ -1,3 +1,4 @@
+#include <unordered_set>
 /*
  * kmp_dmdas.cpp
  */
@@ -59,6 +60,12 @@ struct PerfFeatures {
   }
 };
 
+struct DMDASMapping {
+  void *addr;
+  kmp_int64 bytes;
+  uint64_t type;
+};
+
 struct DMDASTask {
 
   int instance_id; // Unique identifier for this task instance in the current
@@ -66,6 +73,10 @@ struct DMDASTask {
 
   uintptr_t model_id =
       0; // Identifier of the performance model associated with this task.
+
+  bool is_target_data_task = false;
+  TargetOperation operation = TargetOperation::Unknown;
+  std::vector<DMDASMapping> mappings;
 
   PerfFeatures perf_features; // Performance features associated with this task.
 
@@ -110,6 +121,8 @@ struct DMDASTask {
   std::atomic<int> pending_transfers{0};
   std::atomic<bool> transfers_started{false};
   std::atomic<bool> transfers_ready{false};
+
+  double reserved_load = 0.0;
 
   double priority = 0.0; // Scheduling priority of the task.
 
@@ -171,9 +184,9 @@ struct RuntimeWorker {
 
   RuntimeNode *node;
 
-  bool busy;
-
-  DMDASTask *current_task;
+  size_t capacity = 1;
+  size_t peak_active = 0;
+  std::unordered_set<DMDASTask *> active_tasks;
 
   double available_time = 0.0;
 
@@ -186,18 +199,24 @@ struct RuntimeCopy {
   enum State { INVALID, TRANSFERRING, VALID };
 
   State state = INVALID;
+  uint64_t generation = 0;
 };
 
 struct RuntimeData {
+  bool allocation_only = false;
   void *addr;
 
   size_t size;
 
+  uint64_t generation = 0;
   std::vector<RuntimeCopy> copies;
 };
 
 struct RuntimeTransfer {
   RuntimeData *data = nullptr;
+  void *addr = nullptr;
+  size_t bytes = 0;
+  uint64_t generation = 0;
   RuntimeNode *src = nullptr;
   RuntimeNode *dst = nullptr;
 
@@ -226,6 +245,9 @@ public:
 
   bool has_known_valid_copy(void *addr, size_t bytes) const;
 
+  bool has_remote_input(void *addr, size_t bytes,
+                        RuntimeNode *dst) const;
+
   bool has_valid_copy(RuntimeData &, RuntimeNode *);
 
   RuntimeNode *source(RuntimeData &, RuntimeNode *);
@@ -253,6 +275,7 @@ public:
   void recompute_priorities();
 
 private:
+  void prepare_transfers(RuntimeWorker *, DMDASTask *);
   void insert_sorted(RuntimeWorker *, DMDASTask *);
 
   double compute_bottom_level(DMDASTask *,
@@ -718,6 +741,16 @@ public:
 private:
   std::unordered_map<PerfModelKey, MultiRegressionModel, PerfModelKeyHash>
       models;
+
+  struct ExecutionFeedback {
+    std::vector<double> features;
+    double mean_ratio = 1.0;
+    size_t samples = 0;
+  };
+
+  std::unordered_map<PerfModelKey,
+                     std::vector<ExecutionFeedback>,
+                     PerfModelKeyHash> execution_feedback;
 };
 
 // Global variable
@@ -765,6 +798,7 @@ static size_t get_target_arg_size(DMDASTask *task,
 void RuntimeDataManager::reset_copies() {
   for (auto &entry : data_map) {
     entry.second.copies.clear();
+    entry.second.allocation_only = false;
   }
 }
 
@@ -1659,17 +1693,26 @@ RuntimeTransfer *RuntimeTransferManager::submit(RuntimeData *data,
   RuntimeTransfer *existing = find(data, src, dst);
 
   if (existing != nullptr) {
-
+    if (existing->generation != data->generation ||
+        existing->bytes != data->size) {
+      fprintf(stderr,
+              "[DMDAS-COHERENCE] incompatible active transfer\n");
+      std::abort();
+    }
     return existing;
   }
 
   RuntimeTransfer *t = new RuntimeTransfer{};
 
   t->data = data;
+  t->addr = data->addr;
+  t->bytes = data->size;
+  t->generation = data->generation;
   t->src = src;
   t->dst = dst;
 
-  t->completion_time = transfer_time(src, dst, data->size);
+  t->completion_time =
+      src ? transfer_time(src, dst, data->size) : 0.0;
 
   t->finished.store(false, std::memory_order_relaxed);
 
@@ -1688,10 +1731,26 @@ RuntimeTransfer *RuntimeTransferManager::submit(RuntimeData *data,
   return t;
 }
 
-static void execute_ompc_transfer(RuntimeData *data, RuntimeNode *src,
-                                  RuntimeNode *dst) {
-  if (data == nullptr || src == nullptr || dst == nullptr)
+static void execute_ompc_transfer(void *addr, RuntimeNode *src,
+                                  RuntimeNode *dst, size_t bytes) {
+  if (addr == nullptr || dst == nullptr)
     return;
+
+  if (src == nullptr) {
+    using AllocateFn = void (*)(void *, int64_t, int64_t);
+
+    auto allocate = reinterpret_cast<AllocateFn>(
+        KMP_DLSYM("__tgt_target_dmdas_allocate"));
+
+    if (!allocate) {
+      fprintf(stderr, "[DMDAS-ALLOC] missing allocation API\n");
+      std::abort();
+    }
+
+    allocate(addr, static_cast<int64_t>(bytes),
+             static_cast<int64_t>(dst->id));
+    return;
+  }
 
   if (src == dst)
     return;
@@ -1700,11 +1759,11 @@ static void execute_ompc_transfer(RuntimeData *data, RuntimeNode *src,
 
   target_memtask_fn_t target_memtask = nullptr;
 
-  *(void **)(&target_memtask) = KMP_DLSYM("__tgt_target_memtask");
+  *(void **)(&target_memtask) = KMP_DLSYM("__tgt_target_dmdas_memtask");
 
   KMP_ASSERT(target_memtask != nullptr);
 
-  target_memtask(data->addr, static_cast<int64_t>(data->size),
+  target_memtask(addr, static_cast<int64_t>(bytes),
                  static_cast<int64_t>(dst->id), static_cast<int64_t>(src->id));
 }
 
@@ -1727,7 +1786,8 @@ void RuntimeTransferManager::progress(RuntimeTransfer *transfer) {
   /*
    * Do not hold dmdas_mutex while performing the MPI transfer.
    */
-  execute_ompc_transfer(transfer->data, transfer->src, transfer->dst);
+  execute_ompc_transfer(transfer->addr, transfer->src,
+                        transfer->dst, transfer->bytes);
 
   /*
    * RuntimeData::copies is also accessed by callbacks and the scheduler,
@@ -1736,23 +1796,36 @@ void RuntimeTransferManager::progress(RuntimeTransfer *transfer) {
   {
     std::lock_guard<std::mutex> lock(dmdas_mutex);
 
-    bool found = false;
+    if (transfer->generation != transfer->data->generation ||
+        transfer->bytes != transfer->data->size) {
+      fprintf(stderr,
+              "[DMDAS-COHERENCE] obsolete transfer addr=%p\n",
+              transfer->data->addr);
+      std::abort();
+    }
 
-    for (RuntimeCopy &copy : transfer->data->copies) {
-      if (copy.node == transfer->dst) {
+    if (transfer->src != nullptr) {
+      bool found = false;
+
+      for (RuntimeCopy &copy : transfer->data->copies) {
+        if (copy.node == transfer->dst) {
+          copy.state = RuntimeCopy::VALID;
+          copy.generation = transfer->generation;
+          found = true;
+          break;
+        }
+      }
+
+      if (!found) {
+        RuntimeCopy copy;
+        copy.node = transfer->dst;
         copy.state = RuntimeCopy::VALID;
-        found = true;
-        break;
+        copy.generation = transfer->generation;
+
+        transfer->data->copies.push_back(copy);
       }
     }
 
-    if (!found) {
-      RuntimeCopy copy;
-      copy.node = transfer->dst;
-      copy.state = RuntimeCopy::VALID;
-
-      transfer->data->copies.push_back(copy);
-    }
   }
 
   transfer->finished.store(true, std::memory_order_release);
@@ -1770,15 +1843,55 @@ bool RuntimeTransferManager::completed(RuntimeTransfer *transfer) {
 }
 
 RuntimeData &RuntimeDataManager::get(void *addr, size_t size) {
-  auto &data = data_map[addr];
+  auto result = data_map.try_emplace(addr);
+  auto &data = result.first->second;
+  if (result.second) {
+    data.addr = addr;
+    data.size = 0;
+  }
 
-  data.addr = addr;
-
-  if (size > data.size)
+  if (size > data.size) {
+    data.allocation_only = false;
     data.size = size;
+  }
 
   return data;
 }
+static bool runtime_mapping_exists(
+    void *addr, size_t size, RuntimeNode *node);
+
+// Read-only locality hint for speculative prefetch.
+// Actual mapping validity is checked during transfer preparation.
+bool RuntimeDataManager::has_remote_input(
+    void *addr, size_t bytes, RuntimeNode *dst) const {
+
+  if (!addr || !bytes || !dst)
+    return false;
+
+  auto it = data_map.find(addr);
+
+  if (it == data_map.end() || it->second.size < bytes)
+    return false;
+
+  const RuntimeData &data = it->second;
+
+  bool remote = false;
+
+  for (const auto &copy : data.copies) {
+    if (!copy.node ||
+        copy.state != RuntimeCopy::VALID ||
+        copy.generation != data.generation)
+      continue;
+
+    if (copy.node == dst)
+      return false;
+
+    remote = true;
+  }
+
+  return remote;
+}
+
 bool RuntimeDataManager::has_known_valid_copy(
     void *addr, size_t bytes) const {
   auto it = data_map.find(addr);
@@ -1787,7 +1900,10 @@ bool RuntimeDataManager::has_known_valid_copy(
     return false;
 
   for (const auto &copy : it->second.copies)
-    if (copy.state == RuntimeCopy::VALID)
+    if (copy.state == RuntimeCopy::VALID &&
+        copy.generation == it->second.generation &&
+        runtime_mapping_exists(
+            addr, bytes, copy.node))
       return true;
 
   return false;
@@ -1795,8 +1911,15 @@ bool RuntimeDataManager::has_known_valid_copy(
 
 bool RuntimeDataManager::has_valid_copy(RuntimeData &data, RuntimeNode *node) {
   for (auto &copy : data.copies) {
-    if (copy.node == node && copy.state == RuntimeCopy::VALID)
-      return true;
+    if (copy.node == node &&
+        copy.state == RuntimeCopy::VALID &&
+        copy.generation == data.generation) {
+      if (runtime_mapping_exists(
+              data.addr, data.size, node))
+        return true;
+
+      copy.state = RuntimeCopy::INVALID;
+    }
   }
 
   return false;
@@ -1827,7 +1950,9 @@ static bool runtime_mapping_exists(
 
 void RuntimeDataManager::write(
     RuntimeData &data, RuntimeNode *node) {
+  data.allocation_only = false;
 
+  ++data.generation;
   RuntimeCopy *existing = nullptr;
 
   for (auto &copy : data.copies) {
@@ -1849,10 +1974,12 @@ void RuntimeDataManager::write(
 
   if (existing) {
     existing->state = RuntimeCopy::VALID;
+    existing->generation = data.generation;
   } else {
     RuntimeCopy copy;
     copy.node = node;
     copy.state = RuntimeCopy::VALID;
+    copy.generation = data.generation;
     data.copies.push_back(copy);
   }
 }
@@ -1873,8 +2000,15 @@ RuntimeNode *RuntimeDataManager::source(RuntimeData &data,
   double best_cost = DBL_MAX;
 
   for (auto &copy : data.copies) {
-    if (copy.state != RuntimeCopy::VALID)
+    if (copy.state != RuntimeCopy::VALID ||
+        copy.generation != data.generation)
       continue;
+
+    if (!runtime_mapping_exists(
+            data.addr, data.size, copy.node)) {
+      copy.state = RuntimeCopy::INVALID;
+      continue;
+    }
 
     // Prefer an existing valid copy on the destination.
     if (copy.node == dst)
@@ -1984,10 +2118,7 @@ static double host_transfer_cost(DMDASTask *task,
       "OMPCLUSTER_DMDAS_HOST_LATENCY", worker->device_id,
       0.0, false);
 
-  auto *target = KMP_TASK_TO_TASKDATA(task->omp_task)->td_target_info;
-
-  if (!target || !target->args ||
-      !target->arg_sizes || !target->arg_types)
+  if (task->mappings.empty())
     return 0.0;
 
   // Mapping ABI flags from offload/include/omptarget.h.
@@ -1999,17 +2130,17 @@ static double host_transfer_cost(DMDASTask *task,
   std::unordered_map<void *, size_t> counted;
   double cost = 0.0;
 
-  for (int i = 0; i < target->num_args; ++i) {
-    uint64_t type = static_cast<uint64_t>(target->arg_types[i]);
+  for (const auto &mapping : task->mappings) {
+    uint64_t type = mapping.type;
 
     if (!(type & MapTo) || (type & (MapPrivate | MapLiteral)))
       continue;
 
-    if (target->arg_sizes[i] <= 0 || !target->args[i])
+    if (mapping.bytes <= 0 || !mapping.addr)
       continue;
 
-    void *addr = target->args[i];
-    size_t bytes = static_cast<size_t>(target->arg_sizes[i]);
+    void *addr = mapping.addr;
+    size_t bytes = static_cast<size_t>(mapping.bytes);
 
     bool covered_by_dependency = false;
 
@@ -2046,13 +2177,99 @@ static double host_transfer_cost(DMDASTask *task,
   return cost;
 }
 
+
+// Experimental ownership tracking for simple explicit mappings.
+// Protected by dmdas_mutex.
+struct DMDASMappingOwner {
+  RuntimeWorker *worker;
+  size_t bytes;
+  unsigned refs;
+};
+
+static std::unordered_map<void *, DMDASMappingOwner>
+    g_dmdas_mapping_owners;
+
+// Protected by dmdas_mutex.
+static bool g_dmdas_replaying = false;
+
+static bool simple_mapping_operation(DMDASTask *task) {
+  if (task->mappings.size() != 1)
+    return false;
+
+  const auto &m = task->mappings.front();
+
+  if (!m.addr || m.bytes <= 0)
+    return false;
+
+  if (task->operation == TargetOperation::DataBegin)
+    return m.type == 0 || m.type == 1;
+
+  if (task->operation == TargetOperation::DataEnd)
+    return m.type == 0;
+
+  return false;
+}
+
+static RuntimeWorker *mapping_owner(DMDASTask *task) {
+  if (!simple_mapping_operation(task))
+    return nullptr;
+
+  const auto &m = task->mappings.front();
+  auto it = g_dmdas_mapping_owners.find(m.addr);
+
+  if (it == g_dmdas_mapping_owners.end() ||
+      it->second.bytes != static_cast<size_t>(m.bytes))
+    return nullptr;
+
+  return it->second.worker;
+}
+
+static std::unordered_set<DMDASTask *>
+    g_dmdas_cleanup_in_progress;
+
+static void complete_mapping_operation(
+    DMDASTask *task, RuntimeWorker *worker) {
+
+  if (!simple_mapping_operation(task))
+    return;
+
+  const auto &m = task->mappings.front();
+
+  if (task->operation == TargetOperation::DataBegin) {
+    auto result = g_dmdas_mapping_owners.emplace(
+        m.addr, DMDASMappingOwner{
+            worker, static_cast<size_t>(m.bytes), 0});
+
+    auto &owner = result.first->second;
+
+    if (owner.worker != worker ||
+        owner.bytes != static_cast<size_t>(m.bytes)) {
+      g_dmdas_mapping_owners.erase(result.first);
+      return;
+    }
+
+    ++owner.refs;
+
+  } else {
+    auto it = g_dmdas_mapping_owners.find(m.addr);
+
+    if (it == g_dmdas_mapping_owners.end() ||
+        it->second.worker != worker ||
+        it->second.bytes != static_cast<size_t>(m.bytes))
+      return;
+
+    if (--it->second.refs == 0)
+      g_dmdas_mapping_owners.erase(it);
+  }
+}
+
 void RuntimeScheduler::submit(DMDASTask *task) {
   // Locality coefficient in seconds per byte.
   // Preserve the historical policy unless explicitly configured.
   static const double locality_coef = []() -> double {
     const char *value = getenv("OMPCLUSTER_DMDAS_LOCALITY_COEF");
     if (!value)
-      return 1e-6;
+      return 0.0;
 
     char *end = nullptr;
     double coef = std::strtod(value, &end);
@@ -2074,6 +2291,26 @@ void RuntimeScheduler::submit(DMDASTask *task) {
 
   double best_score = DBL_MAX;
   double best_cost = 0.0;
+  double best_compute_cost = 0.0;
+
+  if (getenv("OMPCLUSTER_DMDAS_PLACEMENT_DEBUG")) {
+    fprintf(stderr,
+            "[DMDAS-OP] task=%d op=%d args=%zu\n",
+            task->instance_id,
+            static_cast<int>(task->operation),
+            task->mappings.size());
+
+    for (size_t i = 0; i < task->mappings.size(); ++i) {
+      const auto &mapping = task->mappings[i];
+
+      fprintf(stderr,
+              "[DMDAS-MAP] task=%d arg=%zu addr=%p "
+              "bytes=%lld type=0x%llx\n",
+              task->instance_id, i, mapping.addr,
+              static_cast<long long>(mapping.bytes),
+              static_cast<unsigned long long>(mapping.type));
+    }
+  }
 
   // Register input regions once before evaluating candidates.
   for (size_t I = 0; I < task->deps.size(); ++I) {
@@ -2085,15 +2322,81 @@ void RuntimeScheduler::submit(DMDASTask *task) {
           task->dep_sizes[I]);
   }
 
+  RuntimeWorker *producer_worker = nullptr;
+
+  if (task->is_target_data_task &&
+      task->successors.empty() &&
+      !task->predecessors.empty()) {
+
+    bool unambiguous = true;
+
+    for (DMDASTask *pred : task->predecessors) {
+      if (!pred || !pred->completed ||
+          pred->model_id == 0 ||
+          !pred->assigned_worker) {
+        unambiguous = false;
+        break;
+      }
+
+      if (!producer_worker)
+        producer_worker = pred->assigned_worker;
+      else if (producer_worker != pred->assigned_worker) {
+        unambiguous = false;
+        break;
+      }
+    }
+
+    if (!unambiguous)
+      producer_worker = nullptr;
+  }
+
+  if (producer_worker &&
+      getenv("OMPCLUSTER_DMDAS_PLACEMENT_DEBUG")) {
+    fprintf(stderr,
+            "[DMDAS-TERMINAL] task=%d follows device=%d\n",
+            task->instance_id,
+            producer_worker->device_id);
+  }
+
+  RuntimeWorker *owner_worker = mapping_owner(task);
+
+  if (owner_worker)
+    producer_worker = owner_worker;
+
+  // Replay exposes the entire successor graph at once.
+  // Until allocation scoring accounts for memory capacity,
+  // avoid concentrating root allocations on the fastest GPU.
+  const bool allocation_lookahead =
+      !g_dmdas_replaying &&
+      !owner_worker && !producer_worker &&
+      task->operation == TargetOperation::DataBegin &&
+      task->mappings.size() == 1 &&
+      task->mappings.front().addr != nullptr &&
+      task->mappings.front().bytes > 0 &&
+      task->mappings.front().type == 0;
+
+  std::vector<DMDASTask *> allocation_consumers;
+
+  if (allocation_lookahead) {
+    for (auto *succ : task->successors) {
+      if (succ && !succ->completed &&
+          succ->operation == TargetOperation::Compute &&
+          succ->model_id != 0)
+        allocation_consumers.push_back(succ);
+    }
+  }
+
   for (auto &worker : g_workers) {
+
+    if (producer_worker && &worker != producer_worker)
+      continue;
 
     double compute_cost = g_perf_model.compute_cost(task, &worker);
 
     double initial_transfer = host_transfer_cost(task, &worker);
     double transfer_cost = initial_transfer;
 
-    double cost = worker.available_time + compute_cost +
-                  initial_transfer;
+    double cost = 0.0;
 
     double locality_bonus = 0.0;
 
@@ -2125,7 +2428,6 @@ void RuntimeScheduler::submit(DMDASTask *task) {
 
         double transfer = g_data_manager.transfer_cost(data, worker.node);
 
-        cost += transfer;
         transfer_cost += transfer;
 
         if (g_data_manager.has_valid_copy(data, worker.node)) {
@@ -2134,8 +2436,22 @@ void RuntimeScheduler::submit(DMDASTask *task) {
       }
     }
 
+    cost = std::max(worker.available_time,
+                    transfer_cost - initial_transfer)
+           + compute_cost + initial_transfer;
+
     double score = cost - task->bottom_level -
                    locality_bonus * locality_coef;
+
+    if (!allocation_consumers.empty()) {
+      double consumer_cost = 0.0;
+
+      for (auto *consumer : allocation_consumers)
+        consumer_cost += g_perf_model.compute_cost(consumer, &worker);
+
+      score += consumer_cost / allocation_consumers.size();
+    }
+
 
     if (getenv("OMPCLUSTER_DMDAS_PLACEMENT_DEBUG")) {
       fprintf(stderr,
@@ -2154,6 +2470,7 @@ void RuntimeScheduler::submit(DMDASTask *task) {
     if (score < best_score) {
       best_score = score;
       best_cost = cost;
+      best_compute_cost = compute_cost + initial_transfer;
       best_worker = &worker;
     }
   }
@@ -2173,7 +2490,7 @@ void RuntimeScheduler::submit(DMDASTask *task) {
 
     int forced_worker = atoi(force_env);
 
-    if (forced_worker >= 0 &&
+    if (!owner_worker && forced_worker >= 0 &&
         static_cast<size_t>(forced_worker) < g_workers.size()) {
 
       best_worker = &g_workers[forced_worker];
@@ -2184,7 +2501,11 @@ void RuntimeScheduler::submit(DMDASTask *task) {
        * measured execution time remains the value recorded by the
        * performance model callback.
        */
-      best_cost = best_worker->available_time;
+      best_compute_cost =
+          g_perf_model.compute_cost(task, best_worker)
+          + host_transfer_cost(task, best_worker);
+      best_cost = best_worker->available_time
+                  + best_compute_cost;
       best_score = best_cost - task->bottom_level;
 
       if (getenv("OMPCLUSTER_DMDAS_PLACEMENT_DEBUG")) {
@@ -2214,6 +2535,45 @@ void RuntimeScheduler::submit(DMDASTask *task) {
     std::abort();
   }
 
+  task->pending_transfers.store(
+      0, std::memory_order_relaxed);
+  task->transfers_started.store(
+      false, std::memory_order_relaxed);
+  task->transfers_ready.store(
+      false, std::memory_order_relaxed);
+
+  if (best_worker == nullptr) {
+    printf("DMDAS ERROR: no worker selected for task %d\n", task->instance_id);
+    return;
+  }
+
+  task->reserved_load =
+      std::max(0.0, best_compute_cost);
+
+  best_worker->available_time += task->reserved_load;
+
+  task->priority = best_score;
+
+  if (task->model_id != 0 && best_worker != nullptr) {
+    if (best_worker->id >= 0 &&
+        static_cast<size_t>(best_worker->id) < g_compute_placement.size()) {
+
+      g_compute_placement[best_worker->id]++;
+    }
+  }
+
+  // insert_sorted(best_worker, task);
+  best_worker->ready_queue.push_back(task);
+
+  task->submitted = true;
+}
+
+void RuntimeScheduler::prepare_transfers(
+    RuntimeWorker *worker, DMDASTask *task) {
+
+  KMP_ASSERT(!task->transfers_started.load(
+      std::memory_order_relaxed));
+
   if (task->model_id != 0 && task->transfers.empty()) {
     for (size_t i = 0; i < task->deps.size(); ++i) {
       auto &dep = task->deps[i];
@@ -2230,16 +2590,28 @@ void RuntimeScheduler::submit(DMDASTask *task) {
        * No transfer is required if the destination node
        * already owns a valid copy.
        */
-      if (g_data_manager.has_valid_copy(data, best_worker->node)) {
+      if (g_data_manager.has_valid_copy(data, worker->node)) {
         continue;
       }
 
-      RuntimeNode *src = g_data_manager.source(data, best_worker->node);
+      RuntimeNode *src = g_data_manager.source(data, worker->node);
+
+      if (src == nullptr && data.allocation_only) {
+        if (!runtime_mapping_exists(
+                data.addr, data.size, worker->node)) {
+          RuntimeTransfer *allocation =
+              g_transfer_manager.submit(
+                  &data, nullptr, worker->node);
+          task->transfers.push_back(allocation);
+        }
+        continue;
+      }
+
 
       if (src != nullptr) {
 
         RuntimeTransfer *transfer =
-            g_transfer_manager.submit(&data, src, best_worker->node);
+            g_transfer_manager.submit(&data, src, worker->node);
 
         task->transfers.push_back(transfer);
       }
@@ -2258,7 +2630,7 @@ void RuntimeScheduler::submit(DMDASTask *task) {
   task->pending_transfers.store(static_cast<int>(task->transfers.size()),
                                 std::memory_order_relaxed);
 
-  task->transfers_started.store(has_transfers, std::memory_order_relaxed);
+  task->transfers_started.store(true, std::memory_order_relaxed);
 
   task->transfers_ready.store(!has_transfers, std::memory_order_release);
 
@@ -2270,63 +2642,130 @@ void RuntimeScheduler::submit(DMDASTask *task) {
     g_transfer_executor.submit(task);
   }
 
-  if (best_worker == nullptr) {
-    printf("DMDAS ERROR: no worker selected for task %d\n", task->instance_id);
-    return;
+}
+
+// Prefer dependency-ready release operations over
+// additional work that may increase memory residency.
+static bool dmdas_dispatch_precedes(
+    const DMDASTask *candidate,
+    const DMDASTask *current) {
+
+  const bool candidate_release =
+      candidate->operation == TargetOperation::DataEnd;
+
+  const bool current_release =
+      current->operation == TargetOperation::DataEnd;
+
+  if (candidate_release != current_release)
+    return candidate_release;
+
+  return candidate->bottom_level > current->bottom_level;
+}
+
+// Prefetch only compute tasks requiring actual data movement.
+// Allocation-only operations remain on the execution path.
+static bool dmdas_prefetch_candidate(
+    RuntimeWorker *worker, DMDASTask *task) {
+
+  if (task->operation != TargetOperation::Compute ||
+      task->model_id == 0)
+    return false;
+
+  for (size_t i = 0; i < task->deps.size(); ++i) {
+    const auto &dep = task->deps[i];
+
+    if (!dep.flags.in)
+      continue;
+
+    void *addr = reinterpret_cast<void *>(dep.base_addr);
+    size_t size = task->dep_sizes[i];
+
+    if (g_data_manager.has_remote_input(
+            addr, size, worker->node))
+      return true;
   }
 
-  best_worker->available_time = best_cost;
-
-  task->priority = best_score;
-
-  if (task->model_id != 0 && best_worker != nullptr) {
-    if (best_worker->id >= 0 &&
-        static_cast<size_t>(best_worker->id) < g_compute_placement.size()) {
-
-      g_compute_placement[best_worker->id]++;
-    }
-  }
-
-  // insert_sorted(best_worker, task);
-  best_worker->ready_queue.push_back(task);
-
-  task->submitted = true;
+  return false;
 }
 
 DMDASTask *RuntimeScheduler::pick_next(RuntimeWorker *worker) {
-  if (worker->busy)
+  const bool compute_slot =
+      worker->active_tasks.size() < worker->capacity;
+
+  auto &queue = worker->ready_queue;
+
+  if (queue.empty())
     return nullptr;
 
-  if (worker->ready_queue.empty()) {
-    return nullptr;
-  }
+  // Finish already admitted tasks before preparing more.
+  size_t preparing = 0;
+  auto ready = queue.end();
 
-  /*
-   * A task may be dependency-ready but still waiting for its data.
-   *
-   * Do not reserve the compute worker for such a task. Also avoid
-   * head-of-line blocking: a later task whose transfers have completed
-   * may run first.
-   */
-  for (auto it = worker->ready_queue.begin(); it != worker->ready_queue.end();
-       ++it) {
-
+  for (auto it = queue.begin(); it != queue.end(); ++it) {
     DMDASTask *task = *it;
 
-    if (!task->transfers_ready.load(std::memory_order_acquire)) {
+    if (!task->transfers_started.load(
+            std::memory_order_relaxed))
       continue;
-    }
 
-    worker->ready_queue.erase(it);
+    ++preparing;
 
+    if (!task->transfers_ready.load(
+            std::memory_order_acquire))
+      continue;
+
+    if (ready == queue.end() ||
+        dmdas_dispatch_precedes(task, *ready))
+      ready = it;
+  }
+
+  if (compute_slot && ready != queue.end()) {
+    DMDASTask *task = *ready;
+    queue.erase(ready);
     return task;
   }
 
-  /*
-   * The queue contains work, but none of it is data-ready yet.
-   */
+  // Bound prefetched work independently of execution.
+  if (preparing >= worker->capacity)
+    return nullptr;
+
+  auto best = queue.end();
+
+  for (auto it = queue.begin(); it != queue.end(); ++it) {
+    DMDASTask *task = *it;
+
+    if (task->transfers_started.load(
+            std::memory_order_relaxed))
+      continue;
+
+    if (!compute_slot &&
+        !dmdas_prefetch_candidate(worker, task))
+      continue;
+
+    if (best == queue.end() ||
+        dmdas_dispatch_precedes(task, *best))
+      best = it;
+  }
+
+  if (best == queue.end())
+    return nullptr;
+
+  DMDASTask *task = *best;
+
+  prepare_transfers(worker, task);
+
+  // Tasks requiring no transfer can execute immediately.
+  if (compute_slot &&
+      task->transfers_ready.load(
+          std::memory_order_acquire)) {
+    queue.erase(best);
+    return task;
+  }
+
+  // Transfer completion will wake the scheduler.
   return nullptr;
 }
+
 
 static void build_default_perf_features(DMDASTask *task) {
   if (!task)
@@ -2385,11 +2824,6 @@ double PerformanceModel::compute_cost(DMDASTask *task, RuntimeWorker *worker) {
    * for controlled ablation/reproduction of the legacy behaviour.
    */
   if (task->model_id == 0) {
-    const char *env = getenv("OMPCLUSTER_DMDAS_NON_TARGET_COST");
-
-    if (env != nullptr)
-      return atof(env);
-
     return 0.0;
   }
 
@@ -2428,6 +2862,24 @@ double PerformanceModel::compute_cost(DMDASTask *task, RuntimeWorker *worker) {
     return 0.004;
   }
 
+  PerfModelKey key{task->model_id, worker->id,
+                   get_feature_signature(task->perf_features),
+                   task->perf_features.values.size()};
+
+  auto it = execution_feedback.find(key);
+  if (it != execution_feedback.end()) {
+    const auto values = get_feature_values(task->perf_features);
+    for (const auto &feedback : it->second) {
+      if (feedback.features == values && feedback.samples != 0) {
+        const double corrected =
+            prediction * std::max(1.0, feedback.mean_ratio);
+        if (std::isfinite(corrected))
+          return corrected;
+        break;
+      }
+    }
+  }
+
   return prediction;
 }
 
@@ -2451,10 +2903,54 @@ void PerformanceModel::record_execution(DMDASTask *task, RuntimeWorker *worker,
   PerfModelKey key{task->model_id, worker->id, feature_signature,
                    task->perf_features.values.size()};
 
-  /*
-   * Test:
-   * learn only during the first execution.
-   */
+  // Correct underestimated execution costs without modifying
+  // the calibrated regression or its strict validation semantics.
+  // CPU-only feedback ablation.
+  // DeviceType ABI: Shared/APITypes.h.
+  constexpr int CPU_DEVICE_TYPE = 1;
+
+  if (worker->device_type == CPU_DEVICE_TYPE &&
+      task->model_id != 0 &&
+      std::isfinite(duration) && duration > 0.0 &&
+      (perf_model_strict_enabled() ||
+       g_perf_model_frozen.load(std::memory_order_relaxed))) {
+
+    double baseline = 0.0;
+
+    if (predict(task->model_id, worker->id,
+                task->perf_features, baseline) &&
+        std::isfinite(baseline) && baseline > 0.0) {
+
+      const double ratio = duration / baseline;
+
+      if (std::isfinite(ratio) && ratio > 0.0) {
+        auto &entries = execution_feedback[key];
+
+        ExecutionFeedback *feedback = nullptr;
+
+        for (auto &entry : entries) {
+          if (entry.features == features) {
+            feedback = &entry;
+            break;
+          }
+        }
+
+        if (!feedback) {
+          entries.emplace_back();
+          feedback = &entries.back();
+          feedback->features = features;
+        }
+
+        ++feedback->samples;
+
+        feedback->mean_ratio +=
+            (ratio - feedback->mean_ratio) /
+            static_cast<double>(feedback->samples);
+      }
+    }
+  }
+
+  // Preserve the existing optional regression training path.
   if (!perf_model_strict_enabled() &&
       !g_perf_model_frozen.load(std::memory_order_relaxed)) {
 
@@ -2559,8 +3055,21 @@ void __kmp_dmdas_init(int /*nworkers*/) {
     worker.device_type = __kmpc_get_device_type(device);
     worker.node = &node;
 
-    worker.busy = false;
-    worker.current_task = nullptr;
+    // DeviceType ABI: Shared/APITypes.h.
+    constexpr int CUDA_DEVICE_TYPE = 2;
+    constexpr int HSA_DEVICE_TYPE = 3;
+
+    const bool is_gpu =
+        worker.device_type == CUDA_DEVICE_TYPE ||
+        worker.device_type == HSA_DEVICE_TYPE;
+
+    worker.capacity = 1;
+
+    fprintf(stderr,
+            "[DMDAS-CAPACITY] device=%d type=%d capacity=%zu\n",
+            worker.device_id, worker.device_type, worker.capacity);
+    worker.peak_active = 0;
+    worker.active_tasks.clear();
     worker.available_time = 0.0;
     worker.ready_queue.clear();
 
@@ -2642,9 +3151,14 @@ void __kmpc_dmdas_save_perf_model() {
 void __kmp_dmdas_reset_for_replay() {
   std::lock_guard<std::mutex> lock(dmdas_mutex);
 
+  g_dmdas_replaying = true;
+
   static int replay = 0;
 
   ++replay;
+
+  if (getenv("OMPCLUSTER_DMDAS_PLACEMENT_DEBUG"))
+    fprintf(stderr, "[DMDAS-REPLAY] iteration=%d\n", replay);
 
   if (replay == 1) {
     const char *training_env = getenv("OMPCLUSTER_PERF_MODEL_TRAINING");
@@ -2677,8 +3191,17 @@ void __kmp_dmdas_reset_for_replay() {
    */
   for (RuntimeWorker &worker : g_workers) {
     worker.ready_queue.clear();
-    worker.current_task = nullptr;
-    worker.busy = false;
+    if (!worker.active_tasks.empty()) {
+      fprintf(stderr,
+              "[DMDAS-CONCURRENCY] replay with active tasks\n");
+      std::abort();
+    }
+
+    fprintf(stderr,
+            "[DMDAS-CONCURRENCY] device=%d peak=%zu capacity=%zu\n",
+            worker.device_id, worker.peak_active, worker.capacity);
+
+    worker.peak_active = 0;
     worker.available_time = 0.0;
   }
 
@@ -2686,6 +3209,7 @@ void __kmp_dmdas_reset_for_replay() {
     task->completed = false;
     task->submitted = false;
     task->assigned_worker = nullptr;
+    task->reserved_load = 0.0;
     task->transfers.clear();
 
     /*
@@ -2734,12 +3258,11 @@ void __kmp_dmdas_reset_for_replay() {
 }
 
 void __kmp_dmdas_run_ready_tasks() {
-  bool expected = false;
+  scheduler_pending.store(true);
 
-  if (!scheduler_running.compare_exchange_strong(expected, true)) {
-    scheduler_pending.store(true);
+  bool expected = false;
+  if (!scheduler_running.compare_exchange_strong(expected, true))
     return;
-  }
 
   while (true) {
     scheduler_pending.store(false);
@@ -2757,21 +3280,25 @@ void __kmp_dmdas_run_ready_tasks() {
       std::lock_guard<std::mutex> lock(dmdas_mutex);
 
       for (RuntimeWorker &worker : g_workers) {
-        DMDASTask *task = g_scheduler.pick_next(&worker);
+        // pick_next independently controls execution and prefetch.
+        while (true) {
+          DMDASTask *task = g_scheduler.pick_next(&worker);
 
-        if (task == nullptr)
-          continue;
+          if (task == nullptr)
+            break;
 
-        /*
-         * worker.busy now means compute reserved/running.
-         * Transfer execution happens independently in
-         * RuntimeTransferExecutor.
-         */
-        worker.busy = true;
-        worker.current_task = task;
-        task->assigned_worker = &worker;
+          if (!worker.active_tasks.insert(task).second) {
+            fprintf(stderr,
+                    "[DMDAS-CONCURRENCY] duplicate dispatch\n");
+            std::abort();
+          }
 
-        to_execute.emplace_back(&worker, task);
+          worker.peak_active = std::max(
+              worker.peak_active, worker.active_tasks.size());
+
+          task->assigned_worker = &worker;
+          to_execute.emplace_back(&worker, task);
+        }
       }
     }
 
@@ -2912,7 +3439,7 @@ void __kmp_dmdas_notify_task_completed(kmp_task_t *omp_task) {
   bool launch_scheduler = false;
   {
 
-    std::lock_guard<std::mutex> lock(dmdas_mutex);
+    std::unique_lock<std::mutex> lock(dmdas_mutex);
 
     auto it = g_task_map.find(omp_task);
 
@@ -2921,6 +3448,13 @@ void __kmp_dmdas_notify_task_completed(kmp_task_t *omp_task) {
     }
 
     DMDASTask *task = it->second;
+
+    // Completion must be idempotent before changing
+    // residency, worker load or worker ownership.
+    if (task->completed ||
+        g_dmdas_cleanup_in_progress.count(task))
+      return;
+
 
     /*
      * Record the execution time before modifying the worker state.
@@ -2952,11 +3486,142 @@ void __kmp_dmdas_notify_task_completed(kmp_task_t *omp_task) {
 
         RuntimeData &data = g_data_manager.get(addr, size);
 
-        g_data_manager.write(data, node);
+        const bool allocation_only =
+            task->operation == TargetOperation::DataBegin &&
+            simple_mapping_operation(task) &&
+            task->mappings.front().type == 0 &&
+            task->mappings.front().addr == addr &&
+            static_cast<size_t>(
+                task->mappings.front().bytes) == size;
+
+        if (allocation_only) {
+          using FreshFn = int (*)(void *, int64_t, int64_t);
+
+          auto consume_fresh = reinterpret_cast<FreshFn>(
+              KMP_DLSYM(
+                  "__tgt_target_dmdas_consume_fresh_allocation"));
+
+          if (!consume_fresh) {
+            fprintf(stderr,
+                    "[DMDAS-ALLOC] missing freshness API\n");
+            std::abort();
+          }
+
+          const bool fresh = consume_fresh(
+              addr, static_cast<int64_t>(size), node->id);
+
+          bool eligible =
+              fresh && data.size == size &&
+              !g_data_manager.has_known_valid_copy(addr, size) &&
+              g_dmdas_mapping_owners.find(addr) ==
+                  g_dmdas_mapping_owners.end();
+
+          if (eligible) {
+            data.allocation_only = true;
+
+            fprintf(stderr,
+                    "[DMDAS-FRESH] addr=%p bytes=%zu device=%d\n",
+                    addr, size, node->id);
+          } else {
+            data.allocation_only = false;
+
+            // Preserve the historical fallback for unknown mappings.
+            if (!g_data_manager.has_known_valid_copy(addr, size))
+              g_data_manager.write(data, node);
+          }
+
+        } else if (task->operation != TargetOperation::DataEnd) {
+          g_data_manager.write(data, node);
+        }
       }
 
-      task->assigned_worker->current_task = nullptr;
-      task->assigned_worker->busy = false;
+      // Clean up only the last matching explicit release.
+      bool cleanup = false;
+      void *cleanup_addr = nullptr;
+      size_t cleanup_bytes = 0;
+
+      if (task->operation == TargetOperation::DataEnd &&
+          simple_mapping_operation(task)) {
+
+        const auto &m = task->mappings.front();
+        auto owner = g_dmdas_mapping_owners.find(m.addr);
+
+        if (owner != g_dmdas_mapping_owners.end() &&
+            owner->second.worker == worker &&
+            owner->second.bytes ==
+                static_cast<size_t>(m.bytes) &&
+            owner->second.refs == 1) {
+
+          cleanup = true;
+          cleanup_addr = m.addr;
+          cleanup_bytes = static_cast<size_t>(m.bytes);
+        }
+      }
+
+      complete_mapping_operation(task, worker);
+
+      if (cleanup) {
+        std::vector<int64_t> devices;
+
+        for (const auto &w : g_workers)
+          devices.push_back(w.device_id);
+
+        g_dmdas_cleanup_in_progress.insert(task);
+
+        lock.unlock();
+
+        using ReleaseFn = int (*)(void *, int64_t, int64_t);
+
+        auto release = reinterpret_cast<ReleaseFn>(
+            KMP_DLSYM("__tgt_target_dmdas_release"));
+
+        if (!release) {
+          fprintf(stderr,
+                  "[DMDAS-CLEANUP] missing release API\n");
+          std::abort();
+        }
+
+        for (int64_t dev : devices) {
+          int rc = release(
+              cleanup_addr,
+              static_cast<int64_t>(cleanup_bytes),
+              dev);
+
+          if (rc < 0) {
+            fprintf(stderr,
+                    "[DMDAS-CLEANUP] release failed "
+                    "dev=%lld addr=%p\n",
+                    (long long)dev, cleanup_addr);
+            std::abort();
+          }
+        }
+
+        lock.lock();
+
+        RuntimeData &data =
+            g_data_manager.get(cleanup_addr, cleanup_bytes);
+
+        ++data.generation;
+        data.copies.clear();
+        data.allocation_only = false;
+
+        g_dmdas_cleanup_in_progress.erase(task);
+
+        fprintf(stderr,
+                "[DMDAS-CLEANUP] addr=%p bytes=%zu\n",
+                cleanup_addr, cleanup_bytes);
+      }
+
+      worker->available_time =
+        std::max(0.0, worker->available_time - task->reserved_load);
+
+    task->reserved_load = 0.0;
+
+    if (worker->active_tasks.erase(task) != 1) {
+        fprintf(stderr,
+                "[DMDAS-CONCURRENCY] completion of inactive task\n");
+        std::abort();
+      }
     }
 
     /*
@@ -3034,6 +3699,28 @@ kmp_int32 __kmp_dmdas_task_with_deps(ident_t *loc_ref, kmp_int32 gtid,
   kmp_taskdata_t *taskdata = KMP_TASK_TO_TASKDATA(new_task);
 
   g_task_id_map[taskdata->td_task_id] = task;
+
+  if (auto *info = taskdata->td_target_info) {
+    task->operation = info->operation;
+
+    if (info->num_args > 0 &&
+        info->args && info->arg_sizes && info->arg_types) {
+      task->mappings.reserve(info->num_args);
+
+      for (int i = 0; i < info->num_args; ++i) {
+        task->mappings.push_back({
+            info->args[i],
+            info->arg_sizes[i],
+            static_cast<uint64_t>(info->arg_types[i])
+        });
+      }
+    }
+  }
+
+  task->is_target_data_task =
+      taskdata->td_target_info != nullptr &&
+      taskdata->td_target_info->outlined_fn_id == nullptr;
+
 
   if (taskdata->td_target_info != nullptr &&
       taskdata->td_target_info->outlined_fn_id != nullptr) {

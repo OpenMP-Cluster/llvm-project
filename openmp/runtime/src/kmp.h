@@ -2742,6 +2742,7 @@ typedef struct kmp_tdg_info {
                           // __kmpc_taskred_init
   kmp_int32 rec_num_taskred;
   bool is_scheduled = false;
+  std::atomic<kmp_int32> placement_ready;
   std::atomic<kmp_int32>
       num_normal_tasks; // Number of TDG nodes without memory tasks
 } kmp_tdg_info_t;
@@ -4695,7 +4696,16 @@ extern void __kmp_omp_display_env(int verbose);
 // The target nowait regions are encapsulated inside OpenMP tasks, which makes
 // any libomptarget device oblivious of any task structure. To pass the OpenMP
 // Task Graph to the libomptarget, following data must be added to the Graph
+enum class TargetOperation : kmp_int32 {
+  Unknown = 0,
+  Compute = 1,
+  DataBegin = 2,
+  DataEnd = 3,
+  DataUpdate = 4
+};
+
 struct kmp_target_task_data {
+  TargetOperation operation = TargetOperation::Unknown;
   // void *async_handle; // libomptarget async handle for task completion query
   kmp_int64 device_id = -1; // Device ID
   kmp_int64 recording_device_id =

@@ -269,6 +269,11 @@ static void __kmp_pop_task_stack(kmp_int32 gtid, kmp_info_t *thread,
 static bool __kmp_task_is_allowed(int gtid, const kmp_int32 is_constrained,
                                   const kmp_taskdata_t *tasknew,
                                   const kmp_taskdata_t *taskcurr) {
+#if OMPX_TASKGRAPH
+  if (tasknew->is_taskgraph && tasknew->tdg &&
+      !tasknew->tdg->placement_ready.load(std::memory_order_acquire))
+    return false;
+#endif
   if (is_constrained && (tasknew->td_flags.tiedness == TASK_TIED)) {
     // Check if the candidate obeys the Task Scheduling Constraints (TSC)
     // only descendant of all deferred tied tasks can be scheduled, checking
@@ -1883,6 +1888,9 @@ kmp_task_t *__kmpc_omp_target_task_alloc(ident_t *loc_ref, kmp_int32 gtid,
   td_target_info->device_id = device_id;
   td_target_info->recording_device_id = -1;
   td_target_info->outlined_fn_id = outlined_fn_id;
+  td_target_info->operation =
+      outlined_fn_id ? TargetOperation::Compute
+                     : TargetOperation::Unknown;
   td_target_info->num_args = num_args;
   td_target_info->allocBuffers();
   td_target_info->copyBuffers(args_base, args, arg_sizes, arg_types);
@@ -1891,6 +1899,30 @@ kmp_task_t *__kmpc_omp_target_task_alloc(ident_t *loc_ref, kmp_int32 gtid,
 #endif
   return retval;
 }
+
+extern "C" void
+__kmpc_omp_target_task_set_operation(kmp_task_t *task,
+                                    kmp_int32 operation) {
+#if OMPX_TASKGRAPH
+  if (!task)
+    return;
+
+  auto *td = KMP_TASK_TO_TASKDATA(task);
+
+  if (!td->td_target_info)
+    return;
+
+  if (operation < 0 || operation > 4)
+    operation = 0;
+
+  td->td_target_info->operation =
+      static_cast<TargetOperation>(operation);
+#else
+  (void)task;
+  (void)operation;
+#endif
+}
+
 
 /*!
 @ingroup TASKING
@@ -2305,6 +2337,12 @@ kmp_int32 __kmp_omp_task(kmp_int32 gtid, kmp_task_t *new_task,
   }
 
   if (is_proxy || push_rc == TASK_NOT_PUSHED) {
+#if OMPX_TASKGRAPH
+    KMP_ASSERT(!new_taskdata->is_taskgraph ||
+               !new_taskdata->tdg ||
+               new_taskdata->tdg->placement_ready.load(
+                   std::memory_order_acquire));
+#endif
     // Execute this task immediately
     kmp_taskdata_t *current_task = __kmp_threads[gtid]->th.th_current_task;
 
@@ -5978,6 +6016,8 @@ static inline void __kmp_start_record(kmp_int32 gtid,
                                       kmp_int32 tdg_id) {
   kmp_tdg_info_t *tdg =
       (kmp_tdg_info_t *)__kmp_allocate(sizeof(kmp_tdg_info_t));
+  KMP_ATOMIC_ST_RLX(&tdg->placement_ready,
+                    __kmp_use_dmdas_runtime() ? 1 : 0);
   __kmp_global_tdgs[__kmp_curr_tdg_idx] = tdg;
   // Initializing the TDG structure
   tdg->tdg_id = tdg_id;
@@ -6157,6 +6197,7 @@ void __kmpc_end_record_task(ident_t *loc_ref, kmp_int32 gtid,
     if (__kmp_tdg_is_recording(tdg->tdg_status)) {
       if (!use_dmdas) {
         __kmpc_scheduleGraph(tdg);
+        tdg->placement_ready.store(1, std::memory_order_release);
       } else {
         __kmpc_acquireGraphOnly(tdg);
       }

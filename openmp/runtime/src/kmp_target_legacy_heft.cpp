@@ -341,8 +341,8 @@ double LegacyHEFTContext::computeAvgCommCost(const kmp_target_task_t &A,
   if (ItA != CommunicationCost.end()) {
     auto ItB = ItA->second.find(&B);
     if (ItB != ItA->second.end()) {
-      // The cache holds bytes; scale them like a freshly computed value.
-      return CommMultiplier * ItB->second;
+      // The cache already holds the computed communication cost.
+      return ItB->second;
     }
   }
 

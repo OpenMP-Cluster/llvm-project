@@ -10,6 +10,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <mutex>
 #include <cassert>
 #include <cstddef>
 #include <cuda.h>
@@ -562,11 +563,15 @@ struct CUDADeviceTy : public GenericDeviceTy {
       return Err;
     }
 
-    KernelTimings[Stream].push_back(Timing);
+    {
+      std::lock_guard<std::mutex> Lock(KernelTimingsMutex);
+      KernelTimings[Stream].push_back(Timing);
+    }
     return Plugin::success();
   }
 
   Error stopKernelTiming(CUstream Stream) {
+    std::lock_guard<std::mutex> Lock(KernelTimingsMutex);
     auto It = KernelTimings.find(Stream);
     if (It == KernelTimings.end() || It->second.empty())
       return Plugin::success();
@@ -577,13 +582,19 @@ struct CUDADeviceTy : public GenericDeviceTy {
   }
 
   Error collectKernelTiming(CUstream Stream, __tgt_async_info &AsyncInfo) {
-    auto It = KernelTimings.find(Stream);
-    if (It == KernelTimings.end())
-      return Plugin::success();
+    std::deque<KernelTimingTy> Timings;
+    {
+      std::lock_guard<std::mutex> Lock(KernelTimingsMutex);
+      auto It = KernelTimings.find(Stream);
+      if (It == KernelTimings.end())
+        return Plugin::success();
+      Timings.swap(It->second);
+      KernelTimings.erase(It);
+    }
 
     double TotalSeconds = 0.0;
 
-    for (KernelTimingTy &Timing : It->second) {
+    for (KernelTimingTy &Timing : Timings) {
       float Milliseconds = 0.0f;
 
       CUresult Res =
@@ -601,8 +612,6 @@ struct CUDADeviceTy : public GenericDeviceTy {
       if (auto Err = CUDAEventManager.returnResource(Timing.Stop))
         return Err;
     }
-
-    KernelTimings.erase(It);
 
     if (TotalSeconds > 0.0)
       AsyncInfo.KernelExecutionTime = TotalSeconds;
@@ -1361,6 +1370,7 @@ private:
   uint32_t HardwareParallelism = 0;
 
   // DMDAS profiling: one pending GPU kernel timing per CUDA stream.
+  std::mutex KernelTimingsMutex;
   std::unordered_map<CUstream, std::deque<KernelTimingTy>> KernelTimings;
 };
 

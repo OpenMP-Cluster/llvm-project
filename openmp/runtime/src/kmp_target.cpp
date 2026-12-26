@@ -183,6 +183,7 @@ kmp_target_task_data::operator=(const kmp_target_task_data &other) {
   device_id = other.device_id;
   recording_device_id = other.recording_device_id;
   outlined_fn_id = other.outlined_fn_id;
+  operation = other.operation;
   copyBuffers(other.args_base, other.args, other.arg_sizes, other.arg_types);
 
   return *this;

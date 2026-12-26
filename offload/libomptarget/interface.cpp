@@ -610,11 +610,53 @@ EXTERN int __tgt_target_mapping_exists(
          !TPR.isHostPointer();
 }
 
-EXTERN void __tgt_target_memtask(void *HstPtr, int64_t Size, int64_t DstDevice,
-                                 int64_t SrcDevice) {
+EXTERN int __tgt_target_dmdas_consume_fresh_allocation(
+    void *HstPtr, int64_t Size, int64_t DeviceId) {
+
+  if (!PM || !HstPtr || Size <= 0)
+    return 0;
+
+  auto DeviceOrErr = PM->getDevice(DeviceId);
+
+  if (!DeviceOrErr) {
+    consumeError(DeviceOrErr.takeError());
+    return 0;
+  }
+
+  auto TPR = DeviceOrErr->getMappingInfo().getTgtPtrBegin(
+      HstPtr, Size,
+      /*UpdateRefCount=*/false,
+      /*UseHoldRefCount=*/false,
+      /*MustContain=*/true,
+      /*ForceDelete=*/false,
+      /*FromDataEnd=*/false);
+
+  auto *Entry = TPR.getEntry();
+
+  if (!TPR.TargetPointer || !TPR.isPresent() ||
+      TPR.isHostPointer() || !Entry ||
+      Entry->HstPtrBegin !=
+          reinterpret_cast<uintptr_t>(HstPtr) ||
+      Entry->HstPtrEnd - Entry->HstPtrBegin !=
+          static_cast<uint64_t>(Size))
+    return 0;
+
+  return Entry->consumeDMDASFreshAllocation();
+}
+
+static void target_memtask_impl(void *HstPtr, int64_t Size, int64_t DstDevice,
+                                 int64_t SrcDevice, bool DMDAS, bool AllocateOnly = false) {
   assert(PM && "Runtime not initialized");
-  void *SrcPtr, *DstPtr;
-  auto SrcDeviceOrErr = PM->getDevice(SrcDevice);
+  DP(AllocateOnly
+          ? "[DMDAS_ALLOC_PATH] dmdas=%d addr=%p bytes=%lld src=%lld dst=%lld\n"
+          : "[MEMTASK_PATH] dmdas=%d addr=%p bytes=%lld src=%lld dst=%lld\n",
+          (int)DMDAS, HstPtr, (long long)Size,
+          (long long)SrcDevice, (long long)DstDevice);
+
+  void *SrcPtr = nullptr, *DstPtr = nullptr;
+  HostDataToTargetTy *SrcEntry = nullptr;
+  HostDataToTargetTy *DstEntry = nullptr;
+  auto SrcDeviceOrErr = PM->getDevice(AllocateOnly ? DstDevice : SrcDevice);
   if (!SrcDeviceOrErr)
     FATAL_MESSAGE(SrcDevice, "%s", toString(SrcDeviceOrErr.takeError()).c_str());
 
@@ -625,7 +667,7 @@ EXTERN void __tgt_target_memtask(void *HstPtr, int64_t Size, int64_t DstDevice,
   AsyncInfoTy SrcAsyncInfo(*SrcDeviceOrErr);
   AsyncInfoTy DstAsyncInfo(*DstDeviceOrErr);
 
-  {
+  if (!AllocateOnly) {
     MappingInfoTy::HDTTMapAccessorTy SrcHDTTMap =
         SrcDeviceOrErr->getMappingInfo()
             .HostDataToTargetMap.getExclusiveAccessor();
@@ -652,6 +694,11 @@ EXTERN void __tgt_target_memtask(void *HstPtr, int64_t Size, int64_t DstDevice,
       abort();
     }
 
+    SrcEntry = SrcTPR.getEntry();
+    if (!SrcEntry)
+      abort();
+
+    SrcEntry->pinTransfer();
     SrcPtr = SrcTPR.TargetPointer;
   }
 
@@ -659,6 +706,22 @@ EXTERN void __tgt_target_memtask(void *HstPtr, int64_t Size, int64_t DstDevice,
     MappingInfoTy::HDTTMapAccessorTy DstHDTTMap =
         DstDeviceOrErr->getMappingInfo()
             .HostDataToTargetMap.getExclusiveAccessor();
+
+    bool Existing = false;
+
+    if (DMDAS) {
+      auto LR = DstDeviceOrErr->getMappingInfo().lookupMapping(
+          DstHDTTMap, HstPtr, Size);
+      // lookupMapping may return an adjacent entry even
+      // when the requested region is not mapped.
+      Existing = LR.Flags.IsContained ||
+                 LR.Flags.ExtendsBefore ||
+                 LR.Flags.ExtendsAfter;
+
+      DP("[DMDAS_LOOKUP] dev=%lld addr=%p bytes=%lld existing=%d\n",
+              (long long)DstDevice, HstPtr,
+              (long long)Size, (int)Existing);
+    }
 
     TargetPointerResultTy DstTPR =
         DstDeviceOrErr->getMappingInfo().getTargetPointer(
@@ -677,10 +740,49 @@ EXTERN void __tgt_target_memtask(void *HstPtr, int64_t Size, int64_t DstDevice,
       abort();
     }
 
+    DstEntry = DstTPR.getEntry();
+    if (!DstEntry)
+      abort();
+
+    if (DstTPR.Flags.IsNewEntry)
+      DP("[MEMTASK_CREATE] dev=%lld addr=%p bytes=%lld src=%lld\n",
+              (long long)DstDevice, HstPtr,
+              (long long)Size, (long long)SrcDevice);
+
+    DP("[REF_MEMTASK] dev=%lld addr=%p bytes=%lld "
+            "dyn=%llu hold=%llu\n",
+            (long long)DstDevice, HstPtr,
+            (long long)Size,
+            (unsigned long long)DstEntry->getDynRefCount(),
+            (unsigned long long)DstEntry->getHoldRefCount());
+
+    DP("[MEMTASK_OWNER] dmdas=%d dev=%lld addr=%p bytes=%lld "
+            "existing=%d exact_addr=%d entry_bytes=%llu owned=%d\n",
+            (int)DMDAS, (long long)DstDevice, HstPtr,
+            (long long)Size, (int)Existing,
+            (int)(DstEntry->HstPtrBegin == (uintptr_t)HstPtr),
+            (unsigned long long)(DstEntry->HstPtrEnd -
+                                 DstEntry->HstPtrBegin),
+            (int)DstEntry->isDMDASOwned());
+
+    if (DMDAS && !Existing &&
+        DstEntry->HstPtrBegin == (uintptr_t)HstPtr &&
+        DstEntry->HstPtrEnd - DstEntry->HstPtrBegin ==
+            (uint64_t)Size) {
+
+      DstEntry->acquireDMDASOwnership();
+
+      DP("[DMDAS_REPLICA_CREATE] dev=%lld addr=%p bytes=%lld\n",
+              (long long)DstDevice, HstPtr, (long long)Size);
+    }
+
+    DstEntry->pinTransfer();
     DstPtr = DstTPR.TargetPointer;
   }
 
-  int SrcStatus = SrcAsyncInfo.synchronize();
+  int SrcStatus = AllocateOnly
+      ? OFFLOAD_SUCCESS
+      : SrcAsyncInfo.synchronize();
   int DstStatus = DstAsyncInfo.synchronize();
 
   if (SrcStatus != OFFLOAD_SUCCESS ||
@@ -690,7 +792,7 @@ EXTERN void __tgt_target_memtask(void *HstPtr, int64_t Size, int64_t DstDevice,
     abort();
   }
 
-  int CopyStatus = omp_target_memcpy(
+  int CopyStatus = AllocateOnly ? 0 : omp_target_memcpy(
       DstPtr, SrcPtr, Size, 0, 0,
       static_cast<int32_t>(DstDevice),
       static_cast<int32_t>(SrcDevice));
@@ -701,6 +803,98 @@ EXTERN void __tgt_target_memtask(void *HstPtr, int64_t Size, int64_t DstDevice,
             CopyStatus);
     abort();
   }
+
+  int SrcRelease = AllocateOnly
+      ? OFFLOAD_SUCCESS
+      : SrcDeviceOrErr->getMappingInfo()
+            .releaseTransferPin(SrcEntry);
+
+  int DstRelease =
+      DstDeviceOrErr->getMappingInfo()
+          .releaseTransferPin(DstEntry);
+
+  if (SrcRelease != OFFLOAD_SUCCESS ||
+      DstRelease != OFFLOAD_SUCCESS) {
+    fprintf(stderr, "[MEMTASK-ERROR] pin release failed\\n");
+    abort();
+  }
+}
+
+
+// Preserve the historical API for other schedulers.
+EXTERN void __tgt_target_memtask(
+    void *HstPtr, int64_t Size,
+    int64_t DstDevice, int64_t SrcDevice) {
+
+  target_memtask_impl(
+      HstPtr, Size, DstDevice, SrcDevice, false);
+}
+
+EXTERN void __tgt_target_dmdas_memtask(
+    void *HstPtr, int64_t Size,
+    int64_t DstDevice, int64_t SrcDevice) {
+
+  target_memtask_impl(
+      HstPtr, Size, DstDevice, SrcDevice, true);
+}
+
+EXTERN void __tgt_target_dmdas_allocate(
+    void *HstPtr, int64_t Size, int64_t DstDevice) {
+  target_memtask_impl(
+      HstPtr, Size, DstDevice, DstDevice, true, true);
+}
+
+// Return 0 if absent/not owned, 1 if released, -1 on error.
+EXTERN int __tgt_target_dmdas_release(
+    void *HstPtr, int64_t Size, int64_t DeviceId) {
+
+  if (!PM || !HstPtr || Size <= 0)
+    return -1;
+
+  auto DeviceOrErr = PM->getDevice(DeviceId);
+
+  if (!DeviceOrErr) {
+    consumeError(DeviceOrErr.takeError());
+    return -1;
+  }
+
+  auto &MI = DeviceOrErr->getMappingInfo();
+  auto Map = MI.HostDataToTargetMap.getExclusiveAccessor();
+
+  auto LR = MI.lookupMapping(Map, HstPtr, Size);
+  auto *Entry = LR.TPR.getEntry();
+
+  if (!Entry || !Entry->isDMDASOwned())
+    return 0;
+
+  if (Entry->HstPtrBegin != (uintptr_t)HstPtr ||
+      Entry->HstPtrEnd - Entry->HstPtrBegin != (uint64_t)Size)
+    return 0;
+
+  Entry->releaseDMDASOwnership();
+
+  DP("[DMDAS_REPLICA_RELEASE] dev=%lld addr=%p bytes=%lld\n",
+          (long long)DeviceId, HstPtr, (long long)Size);
+
+  if (Entry->getTotalRefCount() != 0)
+    return 1;
+
+  if (Entry->getTransferPinCount() != 0 ||
+      Entry->getDataEndThreadCount() != 0) {
+    Entry->setTransferDeletePending(true);
+    return 1;
+  }
+
+  LR.TPR.setEntry(nullptr);
+
+  int Ret = MI.eraseMapEntry(Map, Entry, Size);
+  Map.destroy();
+
+  if (Ret != OFFLOAD_SUCCESS)
+    return -1;
+
+  return MI.deallocTgtPtrAndEntry(Entry, Size)
+             == OFFLOAD_SUCCESS ? 1 : -1;
 }
 
 EXTERN int __tgt_target_get_device_type(int64_t DeviceId) {

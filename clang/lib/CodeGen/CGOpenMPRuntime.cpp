@@ -3773,6 +3773,29 @@ CGOpenMPRuntime::emitTaskInit(CodeGenFunction &CGF, SourceLocation Loc,
         OMPBuilder.getOrCreateRuntimeFunction(
             CGM.getModule(), OMPRTL___kmpc_omp_target_task_alloc),
         AllocArgs);
+
+    unsigned TargetOp = 0;
+    switch (D.getDirectiveKind()) {
+    case OMPD_target_enter_data:
+      TargetOp = 2;
+      break;
+    case OMPD_target_exit_data:
+      TargetOp = 3;
+      break;
+    case OMPD_target_update:
+      TargetOp = 4;
+      break;
+    default:
+      TargetOp = Data.TargetInfo.OutlinedFnID ? 1 : 0;
+      break;
+    }
+
+    CGF.EmitRuntimeCall(
+        OMPBuilder.getOrCreateRuntimeFunction(
+            CGM.getModule(),
+            OMPRTL___kmpc_omp_target_task_set_operation),
+        {NewTask, CGF.Builder.getInt32(TargetOp)});
+
   } else {
     NewTask =
         CGF.EmitRuntimeCall(OMPBuilder.getOrCreateRuntimeFunction(

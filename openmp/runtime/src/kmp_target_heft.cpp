@@ -12,6 +12,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "kmp_target_heft.h"
+#include "kmp_ompc_comm_model.h"
 
 #include <algorithm>
 #include <chrono>
@@ -203,6 +204,102 @@ void HEFTContext::setTaskMap(kmp_int32 tdg_id) {
   assert(tdg != nullptr && "Expected a non-null task map!");
 }
 
+
+// Calibrated communication costs in the native HEFT profiling unit:
+ // microseconds. CommunicationCost itself remains a byte-volume cache.
+static bool heft_calibrated_comm_enabled() {
+  const char *value = std::getenv("OMPCLUSTER_HEFT_USE_COMM_MODEL");
+  return value && value[0] == '1' && value[1] == '\0';
+}
+
+static const std::vector<std::vector<ompc::CommunicationModel>> &
+heft_communication_matrix() {
+  static const auto matrix = [] {
+    const int N = __kmpc_get_num_devices();
+
+    if (N <= 0)
+      std::abort();
+
+    std::vector<std::vector<ompc::CommunicationModel>> result(
+        N, std::vector<ompc::CommunicationModel>(N));
+
+    for (int S = 0; S < N; ++S) {
+      for (int D = 0; D < N; ++D) {
+        if (S == D)
+          continue;
+
+        for (const char *key : {
+                 "BANDWIDTH", "LATENCY", "THRESHOLD",
+                 "LARGE_BANDWIDTH", "LARGE_LATENCY"}) {
+          char name[128];
+          std::snprintf(name, sizeof(name),
+                        "OMPCLUSTER_DMDAS_%s_%d_%d", key, S, D);
+
+          if (!std::getenv(name)) {
+            std::fprintf(stderr,
+                         "HEFT COMM MODEL: missing %s\n", name);
+            std::abort();
+          }
+        }
+
+        result[S][D] =
+            ompc::CommunicationModel::from_environment(S, D);
+      }
+    }
+
+    return result;
+  }();
+
+  return matrix;
+}
+
+// Preserve the current HEFT argument-matching semantics,
+// but charge latency separately for each matched buffer.
+static std::vector<size_t>
+heft_edge_payloads(const kmp_node_info &A,
+                   const kmp_node_info &B) {
+  std::vector<size_t> payloads;
+
+  if (!A.target_data || !B.target_data)
+    return payloads;
+
+  for (kmp_int32 I = 0; I < A.target_data->num_args; ++I) {
+    if (A.target_data->arg_sizes[I] <= 0)
+      continue;
+
+    for (kmp_int32 J = 0; J < B.target_data->num_args; ++J) {
+      if (A.target_data->args[I] == B.target_data->args[J]) {
+        payloads.push_back(
+            static_cast<size_t>(A.target_data->arg_sizes[I]));
+        break;
+      }
+    }
+  }
+
+  return payloads;
+}
+
+static double heft_transfer_us(
+    const std::vector<size_t> &payloads, int src, int dst) {
+
+  if (src == dst || payloads.empty())
+    return 0.0;
+
+  const auto &matrix = heft_communication_matrix();
+
+  if (src < 0 || dst < 0 ||
+      static_cast<size_t>(src) >= matrix.size() ||
+      static_cast<size_t>(dst) >= matrix.size())
+    std::abort();
+
+  double seconds = 0.0;
+
+  for (size_t bytes : payloads)
+    seconds += matrix[src][dst].seconds(bytes);
+
+  return seconds * 1.0e6;
+}
+
 double HEFTContext::computeCommCost(const kmp_node_info &A, DeviceId DeviceA,
                                     const kmp_node_info &B, DeviceId DeviceB) {
   // If the tasks are to execute on the same rank, we do not pay for the
@@ -210,8 +307,16 @@ double HEFTContext::computeCommCost(const kmp_node_info &A, DeviceId DeviceA,
   if (DeviceA.Rank == DeviceB.Rank)
     return 0.0;
 
-  // FIXME: take actual bandwidth between RankA and RankB into consideration
-  // instead of just using the average cost.
+  if (heft_calibrated_comm_enabled()) {
+    if (DeviceA.Rank <= 0 || DeviceB.Rank <= 0)
+      return 0.0;
+
+    return heft_transfer_us(
+        heft_edge_payloads(A, B),
+        DeviceA.Rank - 1,
+        DeviceB.Rank - 1);
+  }
+
   return computeAvgCommCost(A, B);
 }
 
@@ -219,6 +324,39 @@ double HEFTContext::computeCommCost(const kmp_node_info &A, DeviceId DeviceA,
 /// and accumulate the size of those dependencies (in bytes).
 double HEFTContext::computeAvgCommCost(const kmp_node_info &A,
                                        const kmp_node_info &B) {
+  if (heft_calibrated_comm_enabled()) {
+    const auto payloads = heft_edge_payloads(A, B);
+
+    double bytes = 0.0;
+    for (size_t size : payloads)
+      bytes += static_cast<double>(size);
+
+    // Keep the historical deferred-data placement metric.
+    CommunicationCost[&A][&B] = bytes;
+
+    if (payloads.empty())
+      return 0.0;
+
+    const auto &matrix = heft_communication_matrix();
+    const int N = static_cast<int>(matrix.size());
+
+    double total = 0.0;
+    size_t pairs = 0;
+
+    for (int S = 0; S < N; ++S) {
+      for (int D = 0; D < N; ++D) {
+        if (S == D)
+          continue;
+
+        total += heft_transfer_us(payloads, S, D);
+        ++pairs;
+      }
+    }
+
+    return pairs ? total / static_cast<double>(pairs) : 0.0;
+  }
+
+
 
   double TotalBytes = 0.0;
   // If the communication cost was already computed, then use the cached value.
