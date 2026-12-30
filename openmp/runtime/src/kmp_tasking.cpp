@@ -270,7 +270,10 @@ static bool __kmp_task_is_allowed(int gtid, const kmp_int32 is_constrained,
                                   const kmp_taskdata_t *tasknew,
                                   const kmp_taskdata_t *taskcurr) {
 #if OMPX_TASKGRAPH
+  // Ordinary OpenMP tasks must make progress during TDG recording.
+  // Only target tasks depend on the published device placement.
   if (tasknew->is_taskgraph && tasknew->tdg &&
+      tasknew->td_target_info != nullptr &&
       !tasknew->tdg->placement_ready.load(std::memory_order_acquire))
     return false;
 #endif
@@ -2340,6 +2343,7 @@ kmp_int32 __kmp_omp_task(kmp_int32 gtid, kmp_task_t *new_task,
 #if OMPX_TASKGRAPH
     KMP_ASSERT(!new_taskdata->is_taskgraph ||
                !new_taskdata->tdg ||
+               new_taskdata->td_target_info == nullptr ||
                new_taskdata->tdg->placement_ready.load(
                    std::memory_order_acquire));
 #endif

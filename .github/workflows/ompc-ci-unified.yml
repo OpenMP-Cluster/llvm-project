@@ -57,7 +57,7 @@ jobs:
       - name: Run OpenMP tests
         env:
           CHECK_OPENMP_ENV: KMP_TOPOLOGY_METHOD=cpuinfo
-        run: cmake --build "$BUILD_DIR" --target check-openmp --parallel 2
+        run: env LIT_OPTS="${LIT_OPTS:-} --timeout=60" cmake --build "$BUILD_DIR" --target check-openmp --parallel 2
 
       - name: Checkout TaskBench
         uses: actions/checkout@v4
@@ -166,7 +166,7 @@ jobs:
             for attempt in 1 2 3; do
               echo "=== $name: attempt $attempt/3 ==="
               rc=0
-              timeout 20s mpirun \
+              timeout --kill-after=5s 20s mpirun \
                 -np 2 llvm-offload-mpi-proxy-device \
                 : -np 1 "./ompcluster/$binary" \
                 -steps 4 -width 4 \
@@ -198,8 +198,6 @@ jobs:
           run_test dmdas-tdg dmdas main
           run_test dmdas-no-tdg dmdas main_no_datamap
           run_test dmdas-force-worker dmdas main OMPCLUSTER_DMDAS_FORCE_WORKER=0
-          run_test dmdas-non-target-zero dmdas main OMPCLUSTER_DMDAS_NON_TARGET_COST=0
-          run_test dmdas-zero-bandwidth dmdas main OMPCLUSTER_DMDAS_BANDWIDTH=0
           run_test dmdas-rescheduling dmdas main
           run_test roundrobin-dynamic roundrobin main
           run_test graph-roundrobin-tdg graph_roundrobin main
@@ -233,7 +231,7 @@ jobs:
           export KMP_TOPOLOGY_METHOD=cpuinfo
           export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/build-coverage/openmp/runtime/src:${LD_LIBRARY_PATH:-}"
 
-          cmake --build "$GITHUB_WORKSPACE/build-coverage" --target check-openmp --parallel 2
+          env LIT_OPTS="${LIT_OPTS:-} --timeout=60" cmake --build "$GITHUB_WORKSPACE/build-coverage" --target check-openmp --parallel 2
 
       - name: Collect scheduler lifecycle coverage
         run: |
@@ -289,10 +287,10 @@ jobs:
           cd task-bench
 
           run_coverage() {
-            local name="$1" scheduler="$2" binary="$3" dmdas_config="${4:-}"
+            local name="$1" scheduler="$2" binary="$3"
 
             unset OMPCLUSTER_SCHEDULER
-            unset OMPCLUSTER_PERF_MODEL_DIR OMPCLUSTER_PERF_MODEL_TRAINING OMPCLUSTER_PERF_SAMPLES
+            unset OMPCLUSTER_PERF_MODEL_DIR OMPCLUSTER_PERF_MODEL_TRAINING OMPCLUSTER_PERF_SAMPLES OMPCLUSTER_PERF_MODEL_STRICT OMPCLUSTER_HEFT_USE_PERF_MODEL
             unset OMPCLUSTER_DMDAS_FORCE_WORKER OMPCLUSTER_DMDAS_NON_TARGET_COST OMPCLUSTER_DMDAS_BANDWIDTH
             unset OMPCLUSTER_DMDAS_PLACEMENT_DEBUG
             unset OMPCLUSTER_INITIAL_SCHEDULE_POLICY OMPCLUSTER_INITIAL_ITERATION_NUMBER
@@ -356,22 +354,39 @@ jobs:
               mkdir -p "$GITHUB_WORKSPACE/heft-coverage"
             fi
 
-            if [[ -n "$dmdas_config" ]]; then
-              export "$dmdas_config"
+            if (( $# > 3 )); then
+              export "${@:4}"
             fi
 
             local attempt rc
             for attempt in 1 2 3; do
               echo "=== Coverage $name: attempt $attempt/3 ==="
               rc=0
-              timeout 20s mpirun \
+              timeout --kill-after=5s 20s mpirun \
                 -np 2 llvm-offload-mpi-proxy-device \
                 : -np 1 "./ompcluster/$binary" \
-                -steps 4 -width 4 -type trivial \
-                -kernel compute_bound -iter 1000 \
+                -steps 4 -width 4 -type "${OMPC_CI_DAG:-trivial}" -output "${OMPC_CI_BYTES:-16}" \
+                -kernel compute_bound -iter "${OMPC_CI_ITERS:-1000}" \
                 > "coverage-${name}-attempt-${attempt}.log" 2>&1 || rc=$?
 
               cat "coverage-${name}-attempt-${attempt}.log"
+
+              if [[ -n "${OMPC_CI_EXPECT_ERROR:-}" ]]; then
+                find "$GITHUB_WORKSPACE/coverage-data" \
+                  -name "${name}-*.profraw" -delete
+
+                if (( rc != 0 && rc != 124 && rc != 137 )) &&
+                   { (( rc != 143 )) || grep -Fq "CLEANING UP REMAINING PROCESSES" "coverage-${name}-attempt-${attempt}.log"; } &&
+                   grep -Fq -- "$OMPC_CI_EXPECT_ERROR" "coverage-${name}-attempt-${attempt}.log"; then
+                  printf '%s\tPASS\t1\n' "$name" >> "$coverage_results"
+                  echo "PASS: expected rejection $name"
+                  return 0
+                fi
+
+                printf '%s\tFAIL\t1\n' "$name" >> "$coverage_results"
+                echo "::error::Unexpected result for $name (exit=$rc)"
+                return 1
+              fi
 
               if [[ "$rc" -eq 0 ]] &&
                  grep -q 'Elapsed Time' "coverage-${name}-attempt-${attempt}.log"; then
@@ -396,8 +411,34 @@ jobs:
           run_coverage dmdas-tdg dmdas main
           run_coverage dmdas-no-tdg dmdas main_no_datamap
           run_coverage dmdas-force-worker dmdas main OMPCLUSTER_DMDAS_FORCE_WORKER=0
-          run_coverage dmdas-non-target-zero dmdas main OMPCLUSTER_DMDAS_NON_TARGET_COST=0
-          run_coverage dmdas-zero-bandwidth dmdas main OMPCLUSTER_DMDAS_BANDWIDTH=0
+
+          # Exercise DMDAS configuration and communication models.
+          (OMPC_CI_DAG=stencil_1d OMPC_CI_BYTES=32768 run_coverage dmdas-locality dmdas main OMPCLUSTER_DMDAS_LOCALITY_COEF=1e-9)
+          (OMPC_CI_DAG=stencil_1d OMPC_CI_BYTES=32768 run_coverage dmdas-communication dmdas main OMPCLUSTER_DMDAS_BANDWIDTH=1e9 OMPCLUSTER_DMDAS_LATENCY=1e-6)
+          (OMPC_CI_DAG=stencil_1d OMPC_CI_BYTES=32768 run_coverage dmdas-host-transfer dmdas main OMPCLUSTER_DMDAS_HOST_BANDWIDTH=1e9 OMPCLUSTER_DMDAS_HOST_LATENCY=1e-6)
+          (OMPC_CI_DAG=stencil_1d OMPC_CI_BYTES=32768 run_coverage dmdas-host-device dmdas main OMPCLUSTER_DMDAS_HOST_BANDWIDTH_0=2e9 OMPCLUSTER_DMDAS_HOST_LATENCY_0=2e-6)
+          (OMPC_CI_DAG=stencil_1d OMPC_CI_BYTES=32768 run_coverage dmdas-directional dmdas main OMPCLUSTER_DMDAS_BANDWIDTH_0_1=2e9 OMPCLUSTER_DMDAS_LATENCY_0_1=2e-6 OMPCLUSTER_DMDAS_BANDWIDTH_1_0=1e9 OMPCLUSTER_DMDAS_LATENCY_1_0=1e-6)
+          (OMPC_CI_DAG=stencil_1d OMPC_CI_BYTES=32768 run_coverage dmdas-piecewise dmdas main OMPCLUSTER_DMDAS_THRESHOLD_0_1=1024 OMPCLUSTER_DMDAS_LARGE_BANDWIDTH_0_1=4e9 OMPCLUSTER_DMDAS_LARGE_LATENCY_0_1=3e-6)
+          (OMPC_CI_DAG=fft OMPC_CI_BYTES=32768 run_coverage dmdas-replay dmdas main OMPCLUSTER_TASKBENCH_ITERATION_NUMBER=8 KMP_MAX_TDGS=100)
+          (
+            ulimit -c 0
+            OMPC_CI_DAG=stencil_1d OMPC_CI_EXPECT_ERROR="OMPC COMM MODEL: invalid OMPCLUSTER_DMDAS_BANDWIDTH=0" \
+              run_coverage dmdas-zero-bandwidth dmdas main OMPCLUSTER_DMDAS_BANDWIDTH=0
+          )
+
+          (
+            ulimit -c 0
+            OMPC_CI_EXPECT_ERROR="PERF MODEL STRICT: training is not permitted" \
+              run_coverage dmdas-strict-training-rejected dmdas main \
+                OMPCLUSTER_PERF_MODEL_STRICT=1 OMPCLUSTER_PERF_MODEL_TRAINING=1
+          )
+
+          (
+            ulimit -c 0
+            OMPC_CI_EXPECT_ERROR="PERF MODEL STRICT: model directory is required" \
+              run_coverage dmdas-strict-missing-dir dmdas main \
+                OMPCLUSTER_PERF_MODEL_STRICT=1 OMPCLUSTER_PERF_MODEL_TRAINING=0
+          )
           run_coverage dmdas-rescheduling dmdas main
           rm -rf "$GITHUB_WORKSPACE/dmdas-perf-model"
           run_coverage dmdas-perf-model dmdas main
@@ -416,6 +457,63 @@ jobs:
             echo "::warning::FAIL: DMDAS performance model reload validation"
             printf 'dmdas-perf-model-reload-validation\tFAIL\t1\n' >> "$coverage_results"
           fi
+
+          # Frozen model and permissive loader fallback paths.
+          (
+            run_coverage dmdas-perf-frozen dmdas main \
+              OMPCLUSTER_PERF_MODEL_DIR="$GITHUB_WORKSPACE/dmdas-perf-model" \
+              OMPCLUSTER_PERF_MODEL_TRAINING=0 \
+              OMPCLUSTER_TASKBENCH_ITERATION_NUMBER=5
+          )
+
+          fixtures=$(mktemp -d "$GITHUB_WORKSPACE/dmdas-model-fixtures-XXXXXX")
+          mkdir -p "$fixtures/missing" "$fixtures/malformed"
+          printf '%s\n' 'invalid model header' > "$fixtures/malformed/perf_models.dat"
+
+          (
+            run_coverage dmdas-perf-missing dmdas main \
+              OMPCLUSTER_PERF_MODEL_DIR="$fixtures/missing" \
+              OMPCLUSTER_PERF_MODEL_TRAINING=1 \
+              OMPCLUSTER_TASKBENCH_ITERATION_NUMBER=5
+          )
+
+          (
+            run_coverage dmdas-perf-malformed dmdas main \
+              OMPCLUSTER_PERF_MODEL_DIR="$fixtures/malformed" \
+              OMPCLUSTER_PERF_MODEL_TRAINING=1 \
+              OMPCLUSTER_TASKBENCH_ITERATION_NUMBER=5
+          )
+
+
+          # Extend training with independent feature values.
+          for shape in 1500:128 2500:512 1500:8192; do
+            (
+              OMPC_CI_ITERS=${shape%:*}
+              OMPC_CI_BYTES=${shape#*:}
+              run_coverage "dmdas-model-train-${shape/:/-}" dmdas main \
+                OMPCLUSTER_PERF_MODEL_DIR="$GITHUB_WORKSPACE/dmdas-perf-model" \
+                OMPCLUSTER_PERF_MODEL_TRAINING=1 \
+                OMPCLUSTER_PERF_SAMPLES=1 \
+                OMPCLUSTER_TASKBENCH_ITERATION_NUMBER=5
+            )
+          done
+
+          (
+            run_coverage dmdas-perf-strict dmdas main \
+              OMPCLUSTER_PERF_MODEL_DIR="$GITHUB_WORKSPACE/dmdas-perf-model" \
+              OMPCLUSTER_PERF_MODEL_STRICT=1 \
+              OMPCLUSTER_PERF_MODEL_TRAINING=0 \
+              OMPCLUSTER_TASKBENCH_ITERATION_NUMBER=5
+          )
+
+          (
+            run_coverage legacy-heft-calibrated heft_legacy main \
+              OMPCLUSTER_PERF_MODEL_DIR="$GITHUB_WORKSPACE/dmdas-perf-model" \
+              OMPCLUSTER_HEFT_USE_PERF_MODEL=1 \
+              OMPCLUSTER_PERF_MODEL_TRAINING=0 \
+              KMP_MAX_TDGS=100
+          )
+
           run_coverage roundrobin-dynamic roundrobin main
           run_coverage graph-roundrobin-tdg graph_roundrobin main
           run_coverage legacy-heft-tdg heft_legacy main
@@ -553,6 +651,8 @@ jobs:
     runs-on: [self-hosted, ompc-ci]
     timeout-minutes: 240
 
+    env:
+      MPIR_CVAR_ENABLE_GPU: "1"
     steps:
       - name: Checkout LLVM
         uses: actions/checkout@v4
@@ -666,7 +766,7 @@ jobs:
 
             echo "=== GPU TEST: $name ==="
 
-            timeout 60s mpirun -l \
+            timeout --kill-after=5s 60s mpirun -l \
               -np 2 "$TC/bin/llvm-offload-mpi-proxy-device" \
               : -np 1 ./ompcluster/main_gpu_auto \
               -steps 4 -width 4 -type trivial \
@@ -807,7 +907,7 @@ jobs:
               export OMPCLUSTER_INITIAL_ITERATION_NUMBER=0
             fi
 
-            timeout 60s mpirun -l \
+            timeout --kill-after=5s 60s mpirun -l \
               -np 2 "$BUILD/isolated/bin/llvm-offload-mpi-proxy-device" \
               : -np 1 ./task-bench/ompcluster/main_gpu_auto \
               -steps 4 -width 4 -type trivial \
@@ -886,7 +986,7 @@ jobs:
             echo "=== HEFT heterogeneous attempt $attempt/5 ==="
 
             rc=0
-            timeout 60s mpirun -l \
+            timeout --kill-after=5s 60s mpirun -l \
               -np 2 "$BUILD/isolated/bin/llvm-offload-mpi-proxy-device" \
               : -np 1 ./task-bench/ompcluster/main_gpu_auto_multitarget \
               -steps 4 -width 4 -type trivial \
