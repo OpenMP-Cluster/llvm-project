@@ -1258,6 +1258,28 @@ static void __kmp_task_finish(kmp_int32 gtid, kmp_task_t *task,
     completed = false;
   }
 
+  // DMDAS completion includes remote replica cleanup.
+  // Do not release OpenMP waiters until that cleanup has finished.
+  const bool defer_dmdas_completion =
+      completed && __kmp_use_dmdas_runtime();
+  const auto publish_parent_completion = [&]() {
+
+#if KMP_DEBUG
+    children =
+        -1 +
+#endif
+        KMP_ATOMIC_DEC(&taskdata->td_parent->td_incomplete_child_tasks);
+    KMP_DEBUG_ASSERT(children >= 0);
+
+#if OMPX_TASKGRAPH
+    if (saved_taskgroup && !taskdata->is_taskgraph)
+#else
+    if (saved_taskgroup)
+#endif
+      KMP_ATOMIC_DEC(&saved_taskgroup->count);
+
+  };
+
   if (completed) {
 #if OMPX_TASKGRAPH
     // CPU-only taskgraphs have no target-device profiling entries.
@@ -1290,21 +1312,8 @@ static void __kmp_task_finish(kmp_int32 gtid, kmp_task_t *task,
     if (track_children) {
 
       __kmp_release_deps(gtid, taskdata);
-
-#if KMP_DEBUG
-      children =
-          -1 +
-#endif
-          KMP_ATOMIC_DEC(&taskdata->td_parent->td_incomplete_child_tasks);
-      KMP_DEBUG_ASSERT(children >= 0);
-
-#if OMPX_TASKGRAPH
-      if (saved_taskgroup && !taskdata->is_taskgraph)
-#else
-      if (saved_taskgroup)
-#endif
-        KMP_ATOMIC_DEC(&saved_taskgroup->count);
-
+      if (!defer_dmdas_completion)
+        publish_parent_completion();
     } else if (task_team && (task_team->tt.tt_found_proxy_tasks ||
                              task_team->tt.tt_hidden_helper_task_encountered)) {
 
@@ -1322,7 +1331,8 @@ static void __kmp_task_finish(kmp_int32 gtid, kmp_task_t *task,
     if (taskdata->td_flags.hidden_helper) {
       // Hidden helper tasks can only be executed by hidden helper threads.
       KMP_ASSERT(KMP_HIDDEN_HELPER_THREAD(gtid));
-      KMP_ATOMIC_DEC(&__kmp_unexecuted_hidden_helper_tasks);
+      if (!defer_dmdas_completion)
+        KMP_ATOMIC_DEC(&__kmp_unexecuted_hidden_helper_tasks);
     }
   }
 
@@ -1337,8 +1347,14 @@ static void __kmp_task_finish(kmp_int32 gtid, kmp_task_t *task,
   thread->th.th_current_task = resumed_task;
   if (completed) {
 
-    if (__kmp_use_dmdas_runtime()) {
+    if (defer_dmdas_completion) {
       __kmp_dmdas_notify_task_completed(task);
+
+      if (track_children)
+        publish_parent_completion();
+
+      if (taskdata->td_flags.hidden_helper)
+        KMP_ATOMIC_DEC(&__kmp_unexecuted_hidden_helper_tasks);
     }
 
     __kmp_free_task_and_ancestors(gtid, taskdata, thread);

@@ -54,6 +54,43 @@ jobs:
         if: always()
         run: sccache --show-stats || true
 
+      - name: Select GNU tee for OpenMP tests
+        run: |
+          set -euo pipefail
+          if tee --version | grep -F "tee (GNU coreutils)" >/dev/null; then
+            exit 0
+          fi
+
+          DIR=$(mktemp -d "$RUNNER_TEMP/ompc-gnu-XXXXXX")
+          mkdir -p "$DIR/bin"
+
+          (
+            cd "$DIR"
+            apt download gnu-coreutils
+            dpkg-deb -x gnu-coreutils_*.deb extracted
+          )
+
+          while IFS= read -r -d '' candidate; do
+            ln -sfn "$candidate" "$DIR/bin/tee"
+            if "$DIR/bin/tee" --version 2>/dev/null |
+                grep -F "tee (GNU coreutils)" >/dev/null; then
+              break
+            fi
+          done < <(
+            find -L "$DIR/extracted" -type f -executable \
+              \( -iname '*tee*' -o -iname '*coreutils*' \) -print0
+          )
+
+          if ! "$DIR/bin/tee" --version 2>/dev/null |
+              grep -F "tee (GNU coreutils)" >/dev/null; then
+            echo "::error::GNU tee not found"
+            dpkg-deb -c "$DIR"/gnu-coreutils_*.deb | grep -i tee || true
+            exit 1
+          fi
+
+          "$DIR/bin/tee" --version
+          echo "$DIR/bin" >> "$GITHUB_PATH"
+
       - name: Run OpenMP tests
         env:
           CHECK_OPENMP_ENV: KMP_TOPOLOGY_METHOD=cpuinfo
