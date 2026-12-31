@@ -14,6 +14,8 @@
 #ifndef _OMPTARGET_HEFT_H
 #define _OMPTARGET_HEFT_H
 
+#include <cstddef>
+#include <unordered_map>
 #include "kmp_target_basescheduler.h"
 #include "kmp.h"
 
@@ -198,6 +200,9 @@ public:
   void dump(kmp_int32 NumDevices);
 
 private:
+  const kmp_tdg_info_t *CalibratedGraph = nullptr;
+  std::unordered_map<std::size_t, std::vector<double>> CalibratedCosts;
+
   void buildDeviceTypeMap();
   void computeAvgCompCosts();
   void homogeneousInterpolation();

@@ -266,6 +266,17 @@ static void __kmp_pop_task_stack(kmp_int32 gtid, kmp_info_t *thread,
 // returns 1 if new task is allowed to execute, 0 otherwise
 // checks Task Scheduling constraint (if requested) and
 // mutexinoutset dependencies if any
+#if OMPX_TASKGRAPH
+static bool __kmp_modern_heft_perf_enabled() {
+  static const bool Enabled = [] {
+    const char *Scheduler = getenv("OMPCLUSTER_SCHEDULER");
+    return Scheduler && strcmp(Scheduler, "heft") == 0 &&
+           __kmp_legacy_perf_enabled();
+  }();
+  return Enabled;
+}
+#endif
+
 static bool __kmp_task_is_allowed(int gtid, const kmp_int32 is_constrained,
                                   const kmp_taskdata_t *tasknew,
                                   const kmp_taskdata_t *taskcurr) {
@@ -1303,6 +1314,11 @@ static void __kmp_task_finish(kmp_int32 gtid, kmp_task_t *task,
 #endif
 
 #if OMPX_TASKGRAPH
+    // Initial HEFT placement has consumed these features.
+    // Release them only after actual task completion.
+    if (taskdata->td_target_info && __kmp_modern_heft_perf_enabled())
+      __kmp_legacy_perf_release(taskdata->td_task_id);
+
     taskdata->td_target_info = NULL; // will be set only in target task alloc
 #endif
 
@@ -1915,6 +1931,11 @@ kmp_task_t *__kmpc_omp_target_task_alloc(ident_t *loc_ref, kmp_int32 gtid,
   td_target_info->copyBuffers(args_base, args, arg_sizes, arg_types);
 
   taskdata->td_target_info = td_target_info;
+
+  // Preserve features before another target task can consume them.
+  // Legacy HEFT and DMDAS retain their existing capture paths.
+  if (outlined_fn_id && __kmp_modern_heft_perf_enabled())
+    __kmp_legacy_perf_capture(taskdata->td_task_id, gtid);
 #endif
   return retval;
 }

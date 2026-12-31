@@ -12,6 +12,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "kmp_target_heft.h"
+#include "kmp_dmdas.h"
 #include "kmp_ompc_comm_model.h"
 
 #include <algorithm>
@@ -202,6 +203,11 @@ void HEFTContext::clearCompCost() {
 void HEFTContext::setTaskMap(kmp_int32 tdg_id) {
   tdg = __kmpc_find_tdg(tdg_id);
   assert(tdg != nullptr && "Expected a non-null task map!");
+
+  if (CalibratedGraph && CalibratedGraph != tdg) {
+    CalibratedCosts.clear();
+    CalibratedGraph = nullptr;
+  }
 }
 
 
@@ -969,6 +975,136 @@ void HEFTContext::interpolateCompCost(kmp_int32 scheduling_iteration_counter,
   if (heterogeneousInterpolation && deviceTypeNumber > 1) {
     for (auto &typeMap : device_restricted_CompCost)
       typeMap.clear();
+  }
+
+
+
+  // Use calibrated costs until a valid measurement is available.
+  // Keep the original interpolation path when calibration is disabled.
+  if (__kmp_legacy_perf_enabled() &&
+      (!scheduling_iteration_counter || CalibratedGraph == tdg)) {
+
+    if (!heft_calibrated_comm_enabled()) {
+      std::fprintf(stderr,
+                   "HEFT PERF MODEL: calibrated communication costs required\n");
+      std::abort();
+    }
+
+    const int NumDevices = __kmpc_get_num_devices();
+    if (NumDevices <= 0)
+      std::abort();
+
+    const bool InitialPlacement = !scheduling_iteration_counter;
+
+    if (InitialPlacement) {
+      CalibratedCosts.clear();
+      CalibratedGraph = tdg;
+    }
+
+    ComputationCost.clear();
+    AverageComputationCost.clear();
+
+    size_t Predictions = 0;
+    size_t Measured = 0;
+    size_t Retained = 0;
+
+    for (auto *Taskptr : TopologicalOrder(tdg)) {
+      const bool DataTask = isTargetDataTask(*Taskptr);
+      const bool ComputeTask =
+          !DataTask && Taskptr->is_target_task && Taskptr->target_data &&
+          Taskptr->target_data->outlined_fn_id != nullptr;
+
+      const auto TaskIndex = static_cast<std::size_t>(
+          KMP_TASKPTR_TO_TDG_TASKID(Taskptr));
+
+      if (ComputeTask && InitialPlacement) {
+        if (!Taskptr->task)
+          std::abort();
+
+        const int TaskId =
+            KMP_TASK_TO_TASKDATA(Taskptr->task)->td_task_id;
+
+        auto &Costs = CalibratedCosts[TaskIndex];
+        Costs.resize(NumDevices);
+
+        for (int Device = 0; Device < NumDevices; ++Device) {
+          double Prediction = 0.0;
+
+          if (!__kmp_legacy_perf_predict(
+                  TaskId, Taskptr->target_data->outlined_fn_id,
+                  Device, Prediction) ||
+              !std::isfinite(Prediction) || Prediction <= 0.0) {
+            std::fprintf(stderr,
+                         "HEFT PERF MODEL: missing prediction "
+                         "task=%d device=%d\n", TaskId, Device);
+            std::abort();
+          }
+
+          Costs[Device] = Prediction * 1.0e6;
+          ++Predictions;
+        }
+      }
+
+      const auto Prior = CalibratedCosts.find(TaskIndex);
+
+      if (ComputeTask &&
+          (Prior == CalibratedCosts.end() ||
+           Prior->second.size() != static_cast<size_t>(NumDevices))) {
+        std::fprintf(stderr,
+                     "HEFT PERF MODEL: missing TDG prior task=%zu\n",
+                     TaskIndex);
+        std::abort();
+      }
+
+      for (int Device = 0; Device < NumDevices; ++Device) {
+        double Cost = DataTask ? 1.0 : DefaultCompCost;
+
+        if (ComputeTask)
+          Cost = Prior->second[Device];
+
+        if (!InitialPlacement && !DataTask) {
+          const auto &Profile =
+              tdg->record_map[KMP_TASKPTR_TO_TDG_TASKID(Taskptr)]
+                  .task_time[Device];
+
+          bool Valid = false;
+
+          if (Profile.iteration_number) {
+            const double Observed =
+                static_cast<double>(Profile.mean_time);
+
+            if (std::isfinite(Observed) && Observed > 0.0) {
+              Cost = Observed;
+              Valid = true;
+            }
+          }
+
+          if (ComputeTask) {
+            if (Valid)
+              ++Measured;
+            else
+              ++Retained;
+          }
+        }
+
+        ComputationCost[Taskptr][Device] = Cost;
+      }
+    }
+
+    computeAvgCompCosts();
+    printCompCostMatrices();
+
+    if (InitialPlacement)
+      std::fprintf(stderr,
+                   "HEFT PERF MODEL: initialized %zu calibrated costs\n",
+                   Predictions);
+    else if (scheduling_iteration_counter == 1)
+      std::fprintf(stderr,
+                   "HEFT PERF MODEL: updated %zu measured costs, "
+                   "retained %zu calibrated costs\n",
+                   Measured, Retained);
+
+    return;
   }
 
   bool is_incomplete_profile = false;
