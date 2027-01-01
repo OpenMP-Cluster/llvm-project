@@ -2745,8 +2745,10 @@ typedef struct kmp_tdg_info {
   std::atomic<kmp_int32> placement_ready;
   std::atomic<kmp_int32>
       num_normal_tasks; // Number of TDG nodes without memory tasks
+  kmp_uint64 heft_prior_generation;
 } kmp_tdg_info_t;
 
+bool __kmp_modern_heft_perf_enabled();
 extern int __kmp_tdg_dot;
 extern kmp_int32 __kmp_max_tdgs;
 extern kmp_tdg_info_t **__kmp_global_tdgs;

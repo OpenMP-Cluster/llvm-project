@@ -141,21 +141,7 @@ jobs:
 
             echo "=== $name ==="
 
-            unset OMPCLUSTER_SCHEDULER
-            unset OMPCLUSTER_PERF_MODEL_DIR
-            unset OMPCLUSTER_PERF_MODEL_TRAINING
-            unset OMPCLUSTER_PERF_SAMPLES
-            unset OMPCLUSTER_DMDAS_FORCE_WORKER
-            unset OMPCLUSTER_DMDAS_NON_TARGET_COST
-            unset OMPCLUSTER_DMDAS_BANDWIDTH
-            unset OMPCLUSTER_INITIAL_SCHEDULE_POLICY OMPCLUSTER_INITIAL_ITERATION_NUMBER
-            unset OMPCLUSTER_RESCHEDULING_INTERVAL KMP_MAX_TDGS
-            unset OMPCLUSTER_HEFT_LOG OMPCLUSTER_HEFT_COMM_COEF
-            unset OMPCLUSTER_HEFT_COMP_COST OMPCLUSTER_HEFT_COMM_COST
-            unset OMPCLUSTER_TASK_GRAPH_DUMP_PATH
-            unset OMPCLUSTER_HEFT_DUMP_EDGE_LABEL OMPCLUSTER_HEFT_DUMP_PRED
-            unset OMPCLUSTER_HEFT_DUMP_FAKE_ENTRY OMPCLUSTER_HEFT_DUMP_FAKE_EXIT
-            unset OMPCLUSTER_INTERPOLATION_TYPE
+            source "$GITHUB_WORKSPACE/.github/scripts/reset-scheduler-env.sh"
             export OMPCLUSTER_TASKBENCH_ITERATION_NUMBER=1
 
             export OMPCLUSTER_SCHEDULER="$scheduler"
@@ -326,18 +312,7 @@ jobs:
           run_coverage() {
             local name="$1" scheduler="$2" binary="$3"
 
-            unset OMPCLUSTER_SCHEDULER
-            unset OMPCLUSTER_PERF_MODEL_DIR OMPCLUSTER_PERF_MODEL_TRAINING OMPCLUSTER_PERF_SAMPLES OMPCLUSTER_PERF_MODEL_STRICT OMPCLUSTER_HEFT_USE_PERF_MODEL
-            unset OMPCLUSTER_DMDAS_FORCE_WORKER OMPCLUSTER_DMDAS_NON_TARGET_COST OMPCLUSTER_DMDAS_BANDWIDTH
-            unset OMPCLUSTER_DMDAS_PLACEMENT_DEBUG
-            unset OMPCLUSTER_INITIAL_SCHEDULE_POLICY OMPCLUSTER_INITIAL_ITERATION_NUMBER
-            unset OMPCLUSTER_RESCHEDULING_INTERVAL KMP_MAX_TDGS
-            unset OMPCLUSTER_HEFT_LOG OMPCLUSTER_HEFT_COMM_COEF
-            unset OMPCLUSTER_HEFT_COMP_COST OMPCLUSTER_HEFT_COMM_COST
-            unset OMPCLUSTER_TASK_GRAPH_DUMP_PATH
-            unset OMPCLUSTER_HEFT_DUMP_EDGE_LABEL OMPCLUSTER_HEFT_DUMP_PRED
-            unset OMPCLUSTER_HEFT_DUMP_FAKE_ENTRY OMPCLUSTER_HEFT_DUMP_FAKE_EXIT
-            unset OMPCLUSTER_INTERPOLATION_TYPE
+            source "$GITHUB_WORKSPACE/.github/scripts/reset-scheduler-env.sh"
             export OMPCLUSTER_TASKBENCH_ITERATION_NUMBER=1
 
             export OMPCLUSTER_SCHEDULER="$scheduler"
@@ -550,6 +525,75 @@ jobs:
               OMPCLUSTER_PERF_MODEL_TRAINING=0 \
               KMP_MAX_TDGS=100
           )
+
+          # Adaptive HEFT: deterministic calibrated prior and measured updates.
+          fixture="$GITHUB_WORKSPACE/heft-ci-fixture"
+
+          python3 "$GITHUB_WORKSPACE/.github/scripts/make-heft-ci-fixture.py" \
+              "$GITHUB_WORKSPACE/dmdas-perf-model/perf_models.dat" \
+              "$fixture/perf_models.dat"
+
+          sha256sum "$fixture/perf_models.dat" > "$fixture/model.sha256"
+
+          heft_config=(
+              OMPCLUSTER_PERF_MODEL_DIR="$fixture"
+              OMPCLUSTER_PERF_MODEL_STRICT=1
+              OMPCLUSTER_PERF_MODEL_TRAINING=0
+              OMPCLUSTER_HEFT_USE_PERF_MODEL=1
+              OMPCLUSTER_HEFT_USE_COMM_MODEL=1
+              OMPCLUSTER_RESCHEDULING_INTERVAL=1
+              OMPCLUSTER_INTERPOLATION_TYPE=0
+              KMP_MAX_TDGS=100
+          )
+
+          for src in 0 1 2; do
+              for dst in 0 1 2; do
+                  [[ "$src" == "$dst" ]] && continue
+                  heft_config+=(
+                      "OMPCLUSTER_DMDAS_BANDWIDTH_${src}_${dst}=1e9"
+                      "OMPCLUSTER_DMDAS_LATENCY_${src}_${dst}=1e-6"
+                      "OMPCLUSTER_DMDAS_THRESHOLD_${src}_${dst}=65536"
+                      "OMPCLUSTER_DMDAS_LARGE_BANDWIDTH_${src}_${dst}=1e9"
+                      "OMPCLUSTER_DMDAS_LARGE_LATENCY_${src}_${dst}=1e-6"
+                  )
+              done
+          done
+
+          (
+              unset OMPC_CI_EXPECT_ERROR
+              OMPC_CI_DAG=trivial
+              OMPC_CI_BYTES=16
+              OMPC_CI_ITERS=1000
+
+              rm -f coverage-heft-adaptive-calibrated.log
+
+              run_coverage heft-adaptive-calibrated heft main \
+                  "${heft_config[@]}" \
+                  OMPCLUSTER_INITIAL_SCHEDULE_POLICY=0 \
+                  OMPCLUSTER_INITIAL_ITERATION_NUMBER=0 \
+                  OMPCLUSTER_TASKBENCH_ITERATION_NUMBER=8
+
+              log=coverage-heft-adaptive-calibrated.log
+
+              grep -F 'initialized 48 calibrated costs' "$log"
+              grep -E 'updated [1-9][0-9]* measured costs, retained [1-9][0-9]* calibrated costs' "$log"
+              test "$(grep -cE 'Loop [0-9]+.*Elapsed time' "$log")" -eq 8
+          )
+
+          for policy in 1 2; do
+              (
+                  OMPC_CI_EXPECT_ERROR="HEFT PERF MODEL: incompatible initial round-robin policy"
+
+                  run_coverage "heft-calibrated-reject-$policy" heft main \
+                      "${heft_config[@]}" \
+                      OMPCLUSTER_INITIAL_SCHEDULE_POLICY="$policy" \
+                      OMPCLUSTER_INITIAL_ITERATION_NUMBER=1
+              )
+          done
+
+          sha256sum -c "$fixture/model.sha256"
+
+          # End calibrated HEFT regression.
 
           run_coverage roundrobin-dynamic roundrobin main
           run_coverage graph-roundrobin-tdg graph_roundrobin main
@@ -788,9 +832,7 @@ jobs:
             local log="${name}.log"
             local rc=0
 
-            unset OMPCLUSTER_SCHEDULER
-            unset OMPCLUSTER_INITIAL_SCHEDULE_POLICY
-            unset OMPCLUSTER_INITIAL_ITERATION_NUMBER
+            source "$GITHUB_WORKSPACE/.github/scripts/reset-scheduler-env.sh"
 
             export OMPCLUSTER_SCHEDULER="$scheduler"
 
@@ -930,9 +972,7 @@ jobs:
 
             mkdir -p "$dir"
 
-            unset OMPCLUSTER_SCHEDULER
-            unset OMPCLUSTER_INITIAL_SCHEDULE_POLICY
-            unset OMPCLUSTER_INITIAL_ITERATION_NUMBER
+            source "$GITHUB_WORKSPACE/.github/scripts/reset-scheduler-env.sh"
 
             export OMPCLUSTER_SCHEDULER="$scheduler"
 

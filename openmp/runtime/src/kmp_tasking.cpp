@@ -267,7 +267,7 @@ static void __kmp_pop_task_stack(kmp_int32 gtid, kmp_info_t *thread,
 // checks Task Scheduling constraint (if requested) and
 // mutexinoutset dependencies if any
 #if OMPX_TASKGRAPH
-static bool __kmp_modern_heft_perf_enabled() {
+bool __kmp_modern_heft_perf_enabled() {
   static const bool Enabled = [] {
     const char *Scheduler = getenv("OMPCLUSTER_SCHEDULER");
     return Scheduler && strcmp(Scheduler, "heft") == 0 &&
@@ -6062,6 +6062,13 @@ static inline void __kmp_start_record(kmp_int32 gtid,
   __kmp_global_tdgs[__kmp_curr_tdg_idx] = tdg;
   // Initializing the TDG structure
   tdg->tdg_id = tdg_id;
+
+  tdg->heft_prior_generation = 0;
+  if (__kmp_modern_heft_perf_enabled()) {
+    static std::atomic<kmp_uint64> NextGeneration{1};
+    tdg->heft_prior_generation =
+        NextGeneration.fetch_add(1, std::memory_order_relaxed);
+  }
   tdg->map_size = INIT_MAPSIZE;
   tdg->num_roots = -1;
   tdg->root_tasks = nullptr;

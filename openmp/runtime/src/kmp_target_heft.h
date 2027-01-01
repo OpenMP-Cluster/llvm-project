@@ -200,8 +200,13 @@ public:
   void dump(kmp_int32 NumDevices);
 
 private:
-  const kmp_tdg_info_t *CalibratedGraph = nullptr;
-  std::unordered_map<std::size_t, std::vector<double>> CalibratedCosts;
+  struct GraphPrior {
+    kmp_uint64 Generation = 0;
+    std::unordered_map<std::size_t, std::vector<double>> Costs;
+  };
+
+  kmp_int32 CurrentGraphSlot = -1;
+  std::unordered_map<kmp_int32, GraphPrior> CalibratedGraphs;
 
   void buildDeviceTypeMap();
   void computeAvgCompCosts();
@@ -312,7 +317,7 @@ private:
 class HEFTScheduler final : public BaseScheduler {
 public:
   /// Default constructor.
-  HEFTScheduler() : Ctx(this->tdg) {}
+  HEFTScheduler();
 
   /// Destructor.
   ~HEFTScheduler() {}

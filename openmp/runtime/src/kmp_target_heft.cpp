@@ -204,10 +204,7 @@ void HEFTContext::setTaskMap(kmp_int32 tdg_id) {
   tdg = __kmpc_find_tdg(tdg_id);
   assert(tdg != nullptr && "Expected a non-null task map!");
 
-  if (CalibratedGraph && CalibratedGraph != tdg) {
-    CalibratedCosts.clear();
-    CalibratedGraph = nullptr;
-  }
+  CurrentGraphSlot = tdg_id;
 }
 
 
@@ -981,8 +978,7 @@ void HEFTContext::interpolateCompCost(kmp_int32 scheduling_iteration_counter,
 
   // Use calibrated costs until a valid measurement is available.
   // Keep the original interpolation path when calibration is disabled.
-  if (__kmp_legacy_perf_enabled() &&
-      (!scheduling_iteration_counter || CalibratedGraph == tdg)) {
+  if (__kmp_modern_heft_perf_enabled()) {
 
     if (!heft_calibrated_comm_enabled()) {
       std::fprintf(stderr,
@@ -994,11 +990,20 @@ void HEFTContext::interpolateCompCost(kmp_int32 scheduling_iteration_counter,
     if (NumDevices <= 0)
       std::abort();
 
-    const bool InitialPlacement = !scheduling_iteration_counter;
+    if (CurrentGraphSlot < 0 || !tdg->heft_prior_generation) {
+      std::fprintf(stderr, "HEFT PERF MODEL: invalid TDG generation\n");
+      std::abort();
+    }
+
+    auto &Graph = CalibratedGraphs[CurrentGraphSlot];
+    auto &CalibratedCosts = Graph.Costs;
+
+    const bool InitialPlacement =
+        Graph.Generation != tdg->heft_prior_generation;
 
     if (InitialPlacement) {
       CalibratedCosts.clear();
-      CalibratedGraph = tdg;
+      Graph.Generation = tdg->heft_prior_generation;
     }
 
     ComputationCost.clear();
@@ -1458,6 +1463,17 @@ void HEFTScheduler::scheduleGraph() {
   Ctx.dump(NumDevices);
   addMemoryTasks();
   KG_TRACE(10, ("[HEFT] End HEFT schedule.\n"));
+}
+
+HEFTScheduler::HEFTScheduler() : Ctx(this->tdg) {
+  if (__kmp_modern_heft_perf_enabled() &&
+      (initial_schedule_policy == 1 || initial_schedule_policy == 2) &&
+      initial_iteration > 0) {
+    std::fprintf(stderr,
+                 "HEFT PERF MODEL: incompatible initial round-robin policy; "
+                 "set OMPCLUSTER_INITIAL_SCHEDULE_POLICY=0\n");
+    std::abort();
+  }
 }
 
 /// Reset context and recompute upward ranks for the new graph
