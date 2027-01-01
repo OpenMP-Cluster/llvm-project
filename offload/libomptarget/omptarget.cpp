@@ -333,6 +333,7 @@ void handleTargetOutcome(bool Success, ident_t *Loc) {
       FATAL_MESSAGE0(
           1, "failure of target construct while offloading is mandatory");
     } else {
+
       if (getInfoLevel() & OMP_INFOTYPE_DUMP_TABLE) {
         auto ExclusiveDevicesAccessor = PM->getExclusiveDevicesAccessor();
         for (auto &Device : PM->devices(ExclusiveDevicesAccessor))
@@ -617,6 +618,31 @@ int targetDataBegin(ident_t *Loc, DeviceTy &Device, int32_t ArgNum,
        " - is%s new\n",
        DataSize, DPxPTR(TgtPtrBegin), (TPR.Flags.IsNewEntry ? "" : " not"));
 
+    if (auto *Entry = TPR.getEntry()) {
+      const bool Fresh =
+          ArgNum == 1 && ArgTypes[I] == 0 &&
+          !FromMapper && DataSize > 0 &&
+          TPR.Flags.IsNewEntry && !IsHostPtr &&
+          Entry->HstPtrBegin ==
+              reinterpret_cast<uintptr_t>(HstPtrBegin) &&
+          Entry->HstPtrEnd - Entry->HstPtrBegin ==
+              static_cast<uint64_t>(DataSize);
+
+      Entry->setDMDASFreshAllocation(Fresh);
+    }
+
+    // Experimental audit of simple allocation operations.
+    if (ArgNum == 1 && ArgTypes[I] == 0 &&
+        !FromMapper && DataSize > 0 &&
+        TPR.getEntry() && !IsHostPtr) {
+      DP("[DMDAS-ALLOC-ORIGIN] dev=%lld addr=%p "
+              "bytes=%lld fresh=%d\\n",
+              (long long)Device.DeviceID,
+              HstPtrBegin,
+              (long long)DataSize,
+              (int)TPR.Flags.IsNewEntry);
+    }
+
     if (ArgTypes[I] & OMP_TGT_MAPTYPE_RETURN_PARAM) {
       uintptr_t Delta = (uintptr_t)HstPtrBegin - (uintptr_t)HstPtrBase;
       void *TgtPtrBase = (void *)((uintptr_t)TgtPtrBegin - Delta);
@@ -726,6 +752,10 @@ postProcessingTargetDataEnd(DeviceTy *Device,
     auto *Entry = TPR.getEntry();
 
     const bool IsNotLastUser = Entry->decDataEndThreadCount() != 0;
+    if (Entry->isTransferDeletePending() &&
+        Entry->getTotalRefCount() == 0)
+      DelEntry = true;
+
     if (DelEntry && (Entry->getTotalRefCount() != 0 || IsNotLastUser)) {
       // The thread is not in charge of deletion anymore. Give up access
       // to the HDTT map and unset the deletion flag.
@@ -748,8 +778,25 @@ postProcessingTargetDataEnd(DeviceTy *Device,
       });
     }
 
+    // Preserve the original deletion decision, including
+    // the parent/member mapping rules.
+    if (DelEntry && Entry->getTransferPinCount() != 0) {
+      Entry->setTransferDeletePending(true);
+      DelEntry = false;
+    }
+
     // Give up the lock as we either don't need it anymore (e.g., done with
     // TPR), or erase TPR.
+    DP("[REF_DATAEND] dev=%lld addr=%p bytes=%lld "
+            "dyn=%llu hold=%llu pins=%llu delete=%d\n",
+            (long long)Device->DeviceID,
+            (void *)Entry->HstPtrBegin,
+            (long long)DataSize,
+            (unsigned long long)Entry->getDynRefCount(),
+            (unsigned long long)Entry->getHoldRefCount(),
+            (unsigned long long)Entry->getTransferPinCount(),
+            (int)DelEntry);
+
     TPR.setEntry(nullptr);
 
     if (!DelEntry)

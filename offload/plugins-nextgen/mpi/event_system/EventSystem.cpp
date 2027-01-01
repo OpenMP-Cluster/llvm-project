@@ -14,7 +14,6 @@
 #include "EventSystem.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -22,6 +21,7 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <mutex>
 
 #include <mpi.h>
 #include <unistd.h>
@@ -130,11 +130,7 @@ void EventTy::wait() {
 }
 
 /// Advance the event to the next suspension point and wait a while
-void EventTy::advance() {
-  resume();
-  std::this_thread::sleep_for(
-      std::chrono::microseconds(EventPollingRate.get()));
-}
+void EventTy::advance() { resume(); }
 
 /// Check if the event has completed.
 bool EventTy::done() const { return getHandle().done(); }
@@ -390,8 +386,16 @@ EventTy localExchange(MPIRequestManagerTy RequestManager, void *SrcPtr,
   RequestManager.send(&DstPtr, sizeof(void *), MPI_BYTE);
   RequestManager.send(&Size, 1, MPI_INT64_T);
   RequestManager.send(&AsyncInfoPtr, sizeof(void *), MPI_BYTE);
-  RequestManager.receive(nullptr, 0, MPI_BYTE);
-  co_return (co_await RequestManager);
+  bool DeviceOpStatus = false;
+  RequestManager.receive(&DeviceOpStatus, sizeof(bool), MPI_BYTE);
+
+  if (auto Err = co_await RequestManager; Err)
+    co_return Err;
+
+  if (!DeviceOpStatus)
+    co_return createError("Local device exchange failed");
+
+  co_return llvm::Error::success();
 }
 
 EventTy exchange(MPIRequestManagerTy RequestManager, int SrcRank,
@@ -435,10 +439,32 @@ EventTy launchKernel(MPIRequestManagerTy RequestManager, void *TgtEntryPtr,
 
   RequestManager.send(KernelArgs, sizeof(KernelArgsTy), MPI_BYTE);
 
-  // Event completion notification
+  /* double KernelTime = 0.0;
+
+  // Receive execution time measured by the remote worker.
+  RequestManager.receive(
+      &KernelTime,
+      1,
+      MPI_DOUBLE);
+
+  // Event completion notification.
+  RequestManager.receive(
+      nullptr,
+      0,
+      MPI_BYTE);
+
+  if (auto Error = co_await RequestManager; Error)
+      co_return Error;
+
+  AsyncInfoPtr->KernelExecutionTime = KernelTime;*/
+
+  // Launch acknowledgement only.
   RequestManager.receive(nullptr, 0, MPI_BYTE);
 
-  co_return (co_await RequestManager);
+  if (auto Err = co_await RequestManager; Err)
+    co_return Err;
+
+  co_return llvm::Error::success();
 }
 
 EventTy getGlobal(MPIRequestManagerTy RequestManager,
@@ -465,6 +491,12 @@ EventTy getFunction(MPIRequestManagerTy RequestManager,
 
   RequestManager.receive(KernelPtr, sizeof(void *), MPI_BYTE);
   RequestManager.receive(nullptr, 0, MPI_BYTE);
+  co_return (co_await RequestManager);
+}
+
+EventTy getDeviceType(MPIRequestManagerTy RequestManager,
+                      DeviceType *QueryResult) {
+  RequestManager.receive(QueryResult, sizeof(int), MPI_BYTE);
   co_return (co_await RequestManager);
 }
 
@@ -552,9 +584,20 @@ EventTy queryAsync(MPIRequestManagerTy RequestManager,
   if (auto Err = co_await RequestManager; Err)
     co_return Err;
 
+  double KernelTime = 0.0;
+
+  RequestManager.receive(&KernelTime, 1, MPI_DOUBLE);
+
   RequestManager.receive(nullptr, 0, MPI_BYTE);
 
-  co_return (co_await RequestManager);
+  if (auto Err = co_await RequestManager; Err)
+    co_return Err;
+
+  if (KernelTime > 0.0) {
+    AsyncInfoPtr->KernelExecutionTime = KernelTime;
+  }
+
+  co_return llvm::Error::success();
 }
 
 EventTy printDeviceInfo(MPIRequestManagerTy RequestManager) {

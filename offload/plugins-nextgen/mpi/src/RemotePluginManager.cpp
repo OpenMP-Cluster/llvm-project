@@ -20,6 +20,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <cstdlib>
+#include <set>
+#include "llvm/ADT/StringRef.h"
+#include "llvm/ADT/SmallVector.h"
 
 using namespace llvm;
 using namespace llvm::sys;
@@ -32,13 +36,41 @@ void RemotePluginManager::init() {
   TIMESCOPE();
   DP("Loading RTLs...\n");
 
-  // Attempt to create an instance of each supported plugin.
-#define PLUGIN_TARGET(Name)                                                    \
-  do {                                                                         \
-    Plugins.emplace_back(                                                      \
-        std::unique_ptr<GenericPluginTy>(createPlugin_##Name()));              \
+
+  const char *Env = std::getenv("OMPC_REMOTE_PLUGINS");
+  std::set<std::string> Requested;
+  std::set<std::string> Available;
+
+#define PLUGIN_TARGET(Name) Available.insert(#Name);
+#include "Shared/RemoteTargets.def"
+#undef PLUGIN_TARGET
+
+  if (Env) {
+    llvm::SmallVector<llvm::StringRef, 4> Names;
+    llvm::StringRef(Env).split(Names, ',', -1, true);
+
+    for (auto Name : Names) {
+      if (!Available.count(Name.str()))
+        llvm::report_fatal_error(
+            llvm::Twine("Invalid remote plugin: ") + Name);
+
+      if (!Requested.insert(Name.str()).second)
+        llvm::report_fatal_error(
+            llvm::Twine("Duplicate remote plugin: ") + Name);
+    }
+  }
+
+#define PLUGIN_TARGET(Name)                                      \
+  do {                                                           \
+    if (!Env || Requested.count(#Name))                          \
+      Plugins.emplace_back(                                      \
+          std::unique_ptr<GenericPluginTy>(createPlugin_##Name()));\
   } while (false);
 #include "Shared/RemoteTargets.def"
+#undef PLUGIN_TARGET
+
+  if (Plugins.empty())
+    llvm::report_fatal_error("No remote plugins selected");
 
   DP("RTLs loaded!\n");
 }

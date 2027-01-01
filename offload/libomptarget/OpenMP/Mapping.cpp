@@ -102,7 +102,13 @@ int MappingInfoTy::disassociatePtr(void *HstPtrBegin) {
   }
   // Mapping exists
   HostDataToTargetTy &HDTT = *It->HDTT;
-  std::lock_guard<HostDataToTargetTy> LG(HDTT);
+  std::unique_lock<HostDataToTargetTy> LG(HDTT);
+
+  if (HDTT.getTransferPinCount() != 0 ||
+      HDTT.getDataEndThreadCount() != 0) {
+    REPORT("Cannot disassociate a mapping in use.\\n");
+    return OFFLOAD_FAIL;
+  }
 
   if (HDTT.getHoldRefCount()) {
     // This is based on OpenACC 3.1, sec 3.2.33 "acc_unmap_data", L3656-3657:
@@ -116,6 +122,7 @@ int MappingInfoTy::disassociatePtr(void *HstPtrBegin) {
   if (HDTT.isDynRefCountInf()) {
     DP("Association found, removing it\n");
     void *Event = HDTT.getEvent();
+    LG.unlock();
     delete &HDTT;
     if (Event)
       Device.destroyEvent(Event);
@@ -224,6 +231,12 @@ TargetPointerResultTy MappingInfoTy::getTargetPointer(
       // entry was still there we can reuse the data on the device and avoid a
       // new submission.
       LR.TPR.getEntry()->incRefCount(HasHoldModifier);
+      DP("[REF_ACQUIRE] dev=%lld addr=%p dyn=%llu hold=%llu\n",
+              (long long)Device.DeviceID,
+              (void *)LR.TPR.getEntry()->HstPtrBegin,
+              (unsigned long long)LR.TPR.getEntry()->getDynRefCount(),
+              (unsigned long long)LR.TPR.getEntry()->getHoldRefCount());
+      LR.TPR.getEntry()->setTransferDeletePending(false);
       RefCountAction = " (incremented)";
     } else {
       // It might have been allocated with the parent, but it's still new.
@@ -288,6 +301,12 @@ TargetPointerResultTy MappingInfoTy::getTargetPointer(
     LR.TPR.Flags.IsNewEntry = true;
     uintptr_t TgtAllocBegin =
         (uintptr_t)Device.allocData(TgtPadding + Size, HstPtrBegin);
+
+    if (!TgtAllocBegin) {
+      REPORT("Failed to allocate target mapping.\n");
+      return TargetPointerResultTy{};
+    }
+
     uintptr_t TgtPtrBegin = TgtAllocBegin + TgtPadding;
     // Release the mapping table lock only after the entry is locked by
     // attaching it to TPR.
@@ -307,6 +326,9 @@ TargetPointerResultTy MappingInfoTy::getTargetPointer(
          LR.TPR.getEntry()->dynRefCountToStr().c_str(),
          LR.TPR.getEntry()->holdRefCountToStr().c_str(),
          (HstPtrName) ? getNameFromMapping(HstPtrName).c_str() : "unknown");
+    DP("[MAP_CREATE] dev=%lld addr=%p bytes=%lld\n",
+            (long long)Device.DeviceID,
+            (void *)HstPtrBegin, (long long)Size);
     LR.TPR.TargetPointer = (void *)TgtPtrBegin;
 
     // Notify the plugin about the new mapping.
@@ -396,6 +418,11 @@ TargetPointerResultTy MappingInfoTy::getTgtPtrBegin(
       RefCountAction = " (update suppressed)";
     } else if (LR.TPR.Flags.IsLast) {
       LR.TPR.getEntry()->decRefCount(UseHoldRefCount);
+      DP("[REF_RELEASE] dev=%lld addr=%p dyn=%llu hold=%llu\n",
+              (long long)Device.DeviceID,
+              (void *)LR.TPR.getEntry()->HstPtrBegin,
+              (unsigned long long)LR.TPR.getEntry()->getDynRefCount(),
+              (unsigned long long)LR.TPR.getEntry()->getHoldRefCount());
       assert(LR.TPR.getEntry()->getTotalRefCount() == 0 &&
              "Expected zero reference count when deletion is scheduled");
       if (ForceDelete)
@@ -404,6 +431,11 @@ TargetPointerResultTy MappingInfoTy::getTgtPtrBegin(
         RefCountAction = " (decremented, delayed deletion)";
     } else {
       LR.TPR.getEntry()->decRefCount(UseHoldRefCount);
+      DP("[REF_RELEASE] dev=%lld addr=%p dyn=%llu hold=%llu\n",
+              (long long)Device.DeviceID,
+              (void *)LR.TPR.getEntry()->HstPtrBegin,
+              (unsigned long long)LR.TPR.getEntry()->getDynRefCount(),
+              (unsigned long long)LR.TPR.getEntry()->getHoldRefCount());
       RefCountAction = " (decremented)";
     }
     const char *DynRefCountAction = UseHoldRefCount ? "" : RefCountAction;
@@ -458,6 +490,7 @@ int MappingInfoTy::eraseMapEntry(HDTTMapAccessorTy &HDTTMap,
   assert(Entry && "Trying to delete a null entry from the HDTT map.");
   assert(Entry->getTotalRefCount() == 0 &&
          Entry->getDataEndThreadCount() == 0 &&
+         Entry->getTransferPinCount() == 0 &&
          "Trying to delete entry that is in use or owned by another thread.");
 
   INFO(OMP_INFOTYPE_MAPPING_CHANGED, Device.DeviceID,
@@ -471,6 +504,11 @@ int MappingInfoTy::eraseMapEntry(HDTTMapAccessorTy &HDTTMap,
     REPORT("Trying to remove a non-existent map entry\n");
     return OFFLOAD_FAIL;
   }
+
+  DP("[MAP_ERASE] dev=%lld addr=%p bytes=%lld\n",
+          (long long)Device.DeviceID,
+          (void *)Entry->HstPtrBegin,
+          (long long)(Entry->HstPtrEnd - Entry->HstPtrBegin));
 
   return OFFLOAD_SUCCESS;
 }
@@ -491,12 +529,50 @@ int MappingInfoTy::deallocTgtPtrAndEntry(HostDataToTargetTy *Entry,
 
   int Ret = Device.deleteData((void *)Entry->TgtAllocBegin);
 
+  DP("[MEM_FREE] dev=%lld addr=%p bytes=%lld rc=%d\n",
+          (long long)Device.DeviceID,
+          (void *)Entry->HstPtrBegin,
+          (long long)(Entry->HstPtrEnd - Entry->HstPtrBegin),
+          Ret);
+
   // Notify the plugin about the unmapped memory.
   Ret |= Device.notifyDataUnmapped((void *)Entry->HstPtrBegin);
 
   delete Entry;
 
   return Ret;
+}
+
+int MappingInfoTy::releaseTransferPin(
+    HostDataToTargetTy *Entry) {
+  auto HDTTMap = HostDataToTargetMap.getExclusiveAccessor();
+  Entry->lock();
+
+  Entry->unpinTransfer();
+
+  const bool Delete =
+      Entry->getTransferPinCount() == 0 &&
+      Entry->getDataEndThreadCount() == 0 &&
+      Entry->getTotalRefCount() == 0 &&
+      Entry->isTransferDeletePending();
+
+  if (!Delete) {
+    Entry->unlock();
+    return OFFLOAD_SUCCESS;
+  }
+
+  const int64_t Size =
+      Entry->HstPtrEnd - Entry->HstPtrBegin;
+
+  Entry->unlock();
+
+  int Ret = eraseMapEntry(HDTTMap, Entry, Size);
+  HDTTMap.destroy();
+
+  if (Ret != OFFLOAD_SUCCESS)
+    return Ret;
+
+  return deallocTgtPtrAndEntry(Entry, Size);
 }
 
 static void printCopyInfoImpl(int DeviceId, bool H2D, void *SrcPtrBegin,

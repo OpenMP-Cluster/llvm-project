@@ -116,6 +116,13 @@ private:
     /// targetDataEnd. This is used to ensure that only the last thread that
     /// references this entry will actually delete it.
     int32_t DataEndThreadCount = 0;
+
+    uint64_t TransferPinCount = 0;
+    bool TransferDeletePending = false;
+
+    // Dedicated ownership of a DMDAS-created mapping.
+    bool DMDASOwned = false;
+    bool DMDASFreshAllocation = false;
   };
   // When HostDataToTargetTy is used by std::set, std::set::iterator is const
   // use unique_ptr to make States mutable.
@@ -168,6 +175,60 @@ public:
 
   [[nodiscard]] int32_t getDataEndThreadCount() const {
     return States->DataEndThreadCount;
+  }
+
+  // All transfer state accesses require the entry lock.
+  void setDMDASFreshAllocation(bool Fresh) {
+    States->DMDASFreshAllocation = Fresh;
+  }
+
+  bool consumeDMDASFreshAllocation() {
+    bool Fresh = States->DMDASFreshAllocation;
+    States->DMDASFreshAllocation = false;
+    return Fresh;
+  }
+
+  bool isDMDASOwned() const {
+    return States->DMDASOwned;
+  }
+
+  void acquireDMDASOwnership() {
+    assert(!States->DMDASOwned);
+    assert(getDynRefCount() == 1);
+    assert(getHoldRefCount() == 0);
+
+    incRefCount(true);
+    decRefCount(false);
+    States->DMDASOwned = true;
+  }
+
+  void releaseDMDASOwnership() {
+    assert(States->DMDASOwned);
+    assert(getHoldRefCount() > 0);
+
+    States->DMDASOwned = false;
+    decRefCount(true);
+  }
+
+  void pinTransfer() {
+    ++States->TransferPinCount;
+  }
+
+  void unpinTransfer() {
+    assert(States->TransferPinCount > 0);
+    --States->TransferPinCount;
+  }
+
+  uint64_t getTransferPinCount() const {
+    return States->TransferPinCount;
+  }
+
+  bool isTransferDeletePending() const {
+    return States->TransferDeletePending;
+  }
+
+  void setTransferDeletePending(bool Pending) {
+    States->TransferDeletePending = Pending;
   }
 
   /// Set the event bound to this data map.
@@ -520,6 +581,9 @@ struct MappingInfoTy {
   /// return \c OFFLOAD_FAIL otherwise.
   [[nodiscard]] int deallocTgtPtrAndEntry(HostDataToTargetTy *Entry,
                                           int64_t Size);
+
+  [[nodiscard]] int releaseTransferPin(
+      HostDataToTargetTy *Entry);
 
   int associatePtr(void *HstPtrBegin, void *TgtPtrBegin, int64_t Size);
   int disassociatePtr(void *HstPtrBegin);

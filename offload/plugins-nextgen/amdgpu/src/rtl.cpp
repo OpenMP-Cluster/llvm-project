@@ -694,7 +694,13 @@ struct AMDGPUQueueTy {
     hsa_status_t Status =
         hsa_queue_create(Agent, QueueSize, HSA_QUEUE_TYPE_MULTI, callbackError,
                          &Device, UINT32_MAX, UINT32_MAX, &Queue);
-    return Plugin::check(Status, "error in hsa_queue_create: %s");
+    if (auto Err = Plugin::check(
+            Status, "error in hsa_queue_create: %s"))
+      return Err;
+
+    Status = hsa_amd_profiling_set_profiler_enabled(Queue, 1);
+    return Plugin::check(
+        Status, "error enabling HSA kernel profiling: %s");
   }
 
   /// Deinitialize the queue and destroy its resources.
@@ -945,6 +951,9 @@ private:
     /// operation as input signal.
     AMDGPUSignalTy *Signal;
 
+    /// Whether this slot represents a kernel dispatch.
+    bool IsKernel = false;
+
     /// The actions that must be performed after the operation's completion. Set
     /// to nullptr when there is no action to perform.
     llvm::SmallVector<AMDGPUStreamCallbackTy *> Callbacks;
@@ -1054,6 +1063,9 @@ private:
   /// operation that was already finalized in a previous stream sycnhronize.
   uint32_t SyncCycle;
 
+  /// Accumulated device-side kernel execution time in seconds.
+  double KernelExecutionTime = 0.0;
+
   /// Mutex to protect stream's management.
   mutable std::mutex Mutex;
 
@@ -1086,6 +1098,7 @@ private:
 
     // Set the output signal of the current slot.
     Slots[Curr].Signal = OutputSignal;
+    Slots[Curr].IsKernel = false;
 
     return std::make_pair(Curr, InputSignal);
   }
@@ -1093,7 +1106,41 @@ private:
   /// Complete all pending post actions and reset the stream after synchronizing
   /// or positively querying the stream.
   Error complete() {
+    uint64_t TimestampFrequency = 0;
+
     for (uint32_t Slot = 0; Slot < NextSlot; ++Slot) {
+      if (Slots[Slot].IsKernel) {
+        if (!TimestampFrequency) {
+          hsa_status_t Status = hsa_system_get_info(
+              HSA_SYSTEM_INFO_TIMESTAMP_FREQUENCY,
+              &TimestampFrequency);
+
+          if (auto Err = Plugin::check(
+                  Status, "error reading HSA timestamp frequency: %s"))
+            return Err;
+
+          if (!TimestampFrequency)
+            return Plugin::error(
+                ErrorCode::INVALID_ARGUMENT,
+                "invalid HSA timestamp frequency");
+        }
+
+        hsa_amd_profiling_dispatch_time_t Time{};
+
+        hsa_status_t Status =
+            hsa_amd_profiling_get_dispatch_time(
+                Agent, Slots[Slot].Signal->get(), &Time);
+
+        if (auto Err = Plugin::check(
+                Status, "error reading HSA kernel timestamps: %s"))
+          return Err;
+
+        if (Time.end > Time.start)
+          KernelExecutionTime +=
+              static_cast<double>(Time.end - Time.start) /
+              static_cast<double>(TimestampFrequency);
+      }
+
       // Take the post action of the operation if any.
       if (auto Err = Slots[Slot].performAction())
         return Err;
@@ -1256,6 +1303,8 @@ public:
 
     // Consume stream slot and compute dependencies.
     auto [Curr, InputSignal] = consume(OutputSignal);
+
+    Slots[Curr].IsKernel = true;
 
     // Setup the post action to release the kernel args buffer.
     if (auto Err = Slots[Curr].schedReleaseBuffer(KernelArgs, MemoryManager))
@@ -1521,6 +1570,13 @@ public:
       return std::move(Err);
 
     return true;
+  }
+
+  double consumeKernelExecutionTime() {
+    std::lock_guard<std::mutex> Lock(Mutex);
+    double Time = KernelExecutionTime;
+    KernelExecutionTime = 0.0;
+    return Time;
   }
 
   const AMDGPUQueueTy *getQueue() const { return Queue; }
@@ -2173,6 +2229,9 @@ struct AMDGPUDeviceTy : public GenericDeviceTy, AMDGenericDeviceTy {
     return HardwareParallelism;
   }
 
+  /// AMDGPU returns it device type as HSA_DEVICE
+  DeviceType getDeviceType() const override { return DeviceType::HSA_DEVICE; }
+
   /// We want to set up the RPC server for host services to the GPU if it is
   /// available.
   bool shouldSetupRPCServer() const override { return true; }
@@ -2257,6 +2316,9 @@ struct AMDGPUDeviceTy : public GenericDeviceTy, AMDGenericDeviceTy {
     if (auto Err = Stream->synchronize())
       return Err;
 
+    AsyncInfo.KernelExecutionTime +=
+        Stream->consumeKernelExecutionTime();
+
     // Once the stream is synchronized, return it to stream pool and reset
     // AsyncInfo. This is to make sure the synchronization only works for its
     // own tasks.
@@ -2277,6 +2339,9 @@ struct AMDGPUDeviceTy : public GenericDeviceTy, AMDGenericDeviceTy {
     // Return if it the stream did not complete yet.
     if (!(*CompletedOrErr))
       return Plugin::success();
+
+    AsyncInfo.KernelExecutionTime +=
+        Stream->consumeKernelExecutionTime();
 
     // Once the stream is completed, return it to stream pool and reset
     // AsyncInfo. This is to make sure the synchronization only works for its
